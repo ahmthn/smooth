@@ -66,6 +66,7 @@ pub enum Menu {
     Uninstall(String),
     File(String),
     Bar,
+    Tools,
     Power,
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
@@ -221,6 +222,7 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    Tool(ultrass_protocol::ToolAction),
     Quit,
     RestartExplorer,
 }

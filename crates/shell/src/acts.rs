@@ -399,6 +399,10 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::Tool(action) => {
+                self.close(false);
+                crate::tools::launch::spawn(action);
+            }
             Act::Quit => self.quit(),
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();

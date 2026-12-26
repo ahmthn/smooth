@@ -68,6 +68,20 @@ pub enum Msg {
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// Integrated tool process requests hiding all overlays before raw screen capture.
+    ToolPrepare {
+        id: u64,
+        pid: u32,
+        reply: std::sync::mpsc::SyncSender<ultrass_protocol::CaptureMessage>,
+    },
+    /// Integrated tool process finished raw screen capture.
+    ToolFinished {
+        id: u64,
+    },
+    /// Integrated tool process exited or disconnected mid-capture.
+    ToolDisconnected {
+        id: u64,
+    },
 }
 
 /// A way back to the interface's thread, which it wakes up.

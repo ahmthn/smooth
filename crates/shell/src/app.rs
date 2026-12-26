@@ -89,6 +89,8 @@ pub enum Tick {
     TrayClick,
     /// Give a tray app time to take focus or finish exiting.
     TrayMenu,
+    /// Safety lease expiry for integrated tool screenshot overlay suspension.
+    ToolCaptureTimeout,
 }
 
 struct TrayMenu {
@@ -233,6 +235,10 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Active overlay suspension lease for `smooth --tool` capture.
+    tool_capture: Option<crate::tools::capture::CaptureLease>,
+    /// Background named-pipe broker for `smooth --tool` capture coordination.
+    tool_broker: Option<crate::tools::broker::BrokerHandle>,
     quit: bool,
 }
 
@@ -327,8 +333,11 @@ impl App {
             apps_again: vec![],
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            tool_capture: None,
+            tool_broker: None,
             quit: false,
         };
+        a.tool_broker = Some(crate::tools::broker::start(a.link.clone()));
         a.tidy();
         a.look();
         a.windows();
@@ -582,6 +591,14 @@ impl App {
             Tick::Haul => self.haul(),
             Tick::IslandHold => self.begin_island_drag(),
             Tick::IslandDrag => self.poll_island_drag(),
+            Tick::ToolCaptureTimeout => {
+                if crate::tools::capture::expire_if_due(&mut self.tool_capture, Instant::now()) {
+                    for s in &mut self.screens {
+                        s.resume_after_capture(&self.st);
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Tick::Look => {
                 self.look_around();
                 self.after(Tick::Look, 2000);
@@ -1085,6 +1102,39 @@ impl App {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
             Msg::Picked(p) => self.picked(p),
+            Msg::ToolPrepare { id, pid, reply } => {
+                if !crate::tools::capture::try_begin(&mut self.tool_capture, id, pid, Instant::now()) {
+                    let _ = reply.send(ultrass_protocol::CaptureMessage::Busy);
+                    return;
+                }
+                for s in &mut self.screens {
+                    s.suspend_for_capture();
+                }
+                unsafe {
+                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                }
+                crate::tools::capture::spawn_process_watcher(pid, id, self.link.clone());
+                self.later(Tick::ToolCaptureTimeout, crate::tools::capture::LEASE_DURATION.as_millis() as u64);
+                let _ = reply.send(ultrass_protocol::CaptureMessage::CaptureReady { id });
+            }
+            Msg::ToolFinished { id } => {
+                if crate::tools::capture::finish(&mut self.tool_capture, id) {
+                    self.cancel(Tick::ToolCaptureTimeout);
+                    for s in &mut self.screens {
+                        s.resume_after_capture(&self.st);
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::ToolDisconnected { id } => {
+                if crate::tools::capture::disconnect(&mut self.tool_capture, id) {
+                    self.cancel(Tick::ToolCaptureTimeout);
+                    for s in &mut self.screens {
+                        s.resume_after_capture(&self.st);
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
         }
     }
 
@@ -1153,7 +1203,11 @@ impl App {
     fn build(&mut self) -> Result<()> {
         self.screens.clear();
         for m in self.monitors() {
-            self.screens.push(Overlay::new(&self.gfx, &self.st, &m)?);
+            let mut overlay = Overlay::new(&self.gfx, &self.st, &m)?;
+            if self.tool_capture.is_some() {
+                overlay.suspend_for_capture();
+            }
+            self.screens.push(overlay);
         }
         for s in &self.screens {
             crate::drop::accept(s.input);
@@ -2131,6 +2185,8 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.tool_broker = None;
+        self.tool_capture = None;
         self.screen_time();
         self.save();
         audio::stop_listening();

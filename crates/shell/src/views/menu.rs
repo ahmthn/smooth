@@ -92,6 +92,7 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             v.extend([
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
                 i(g::APPS, tr("What is on the bar"), Act::Open(What::Settings(Page::Bar))),
+                i(g::PICTURE, tr("Screen tools"), Act::Open(What::Menu(Menu::Tools))),
                 None,
                 i(g::SPEED, tr("Task Manager"), Act::Url("taskmgr.exe".into())),
                 i(g::RESTART, tr("Restart Explorer"), Act::RestartExplorer),
@@ -100,6 +101,13 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
             ]);
             v
         }
+        Menu::Tools => vec![
+            i(g::PICTURE, tr("Capture region"), Act::Tool(ultrass_protocol::ToolAction::Snip)),
+            i(g::WINDOW, tr("Capture full screen"), Act::Tool(ultrass_protocol::ToolAction::Fullscreen)),
+            i(g::EDIT, tr("Image editor"), Act::Tool(ultrass_protocol::ToolAction::Editor { file: None })),
+            None,
+            i(g::APPS, tr("UltraSS Dashboard"), Act::Tool(ultrass_protocol::ToolAction::Dashboard)),
+        ],
         Menu::Power => vec![
             i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)),
             i(g::MOON, tr("Sleep"), Act::Session(Session::Sleep)),

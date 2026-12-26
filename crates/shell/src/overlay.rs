@@ -183,6 +183,8 @@ pub struct Overlay {
     unseen: bool,
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
+    /// Temporarily hidden while `smooth --tool` grabs a raw desktop frame.
+    capture_suspended: bool,
     hide_at: Option<Instant>,
 }
 
@@ -242,6 +244,7 @@ impl Overlay {
             alone: false,
             unseen: false,
             kept_off: false,
+            capture_suspended: false,
             hide_at: None,
         };
         win::visible(show, true);
@@ -835,9 +838,30 @@ impl Overlay {
     }
     fn wake(&mut self) {
         self.hide_at = None;
+        if self.capture_suspended {
+            return;
+        }
         win::visible(self.show, true);
         win::raise(self.show);
         win::raise(self.input);
+    }
+    /// Temporarily hides both `input` and `show` windows while a screen capture grabs the desktop.
+    pub fn suspend_for_capture(&mut self) {
+        self.capture_suspended = true;
+        win::visible(self.input, false);
+        win::visible(self.show, false);
+    }
+    /// Restores overlay visibility faithfully after a screen capture finishes or recovers.
+    pub fn resume_after_capture(&mut self, st: &State) {
+        if !self.capture_suspended {
+            return;
+        }
+        self.capture_suspended = false;
+        let show_on = self.side != Side::Gone || self.hide_at.is_some();
+        win::visible(self.show, show_on);
+        win::visible(self.input, !self.kept_off);
+        self.mask(st);
+        self.raise();
     }
     /// Leave the edge to what is full screen: neither the pointer nor clicks end up with us there.
     pub fn keep_off(&mut self, st: &State, on: bool) {
@@ -931,6 +955,9 @@ impl Overlay {
     }
     /// For games: not even the thread at the edge stays.
     pub fn vanish(&self, gone: bool) {
+        if self.capture_suspended {
+            return;
+        }
         win::visible(self.input, !gone);
     }
 
@@ -986,6 +1013,9 @@ impl Overlay {
         next
     }
     pub fn raise(&self) {
+        if self.capture_suspended {
+            return;
+        }
         if self.side != Side::Gone {
             win::raise(self.show);
             win::raise(self.input);
