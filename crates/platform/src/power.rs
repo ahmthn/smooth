@@ -120,8 +120,8 @@ const QUERY: u32 = 0x23_0498;
 const SET: u32 = 0x23_049C;
 /// The laptop's own panel.
 fn panel(set: Option<f32>) -> Option<f32> {
-    unsafe {
-        let h = CreateFileW(w!(r"\\.\LCD"), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
+    let run = |access: u32| unsafe {
+        let h = CreateFileW(w!(r"\\.\LCD"), access, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
         let mut n = 0u32;
         let r = if let Some(v) = set {
             let b = [3u8, (v * 100.0).round() as u8, (v * 100.0).round() as u8];
@@ -132,7 +132,8 @@ fn panel(set: Option<f32>) -> Option<f32> {
         };
         let _ = CloseHandle(h);
         r
-    }
+    };
+    run(0).or_else(|| set.and_then(|_| run(GENERIC_READ.0 | GENERIC_WRITE.0)))
 }
 /// A monitor on a cable, through DDC/CI. Each call takes tens of milliseconds.
 fn external(m: isize, set: Option<f32>) -> Option<f32> {

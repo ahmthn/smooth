@@ -16,6 +16,7 @@ pub struct Wifi {
     /// 0–100.
     pub signal: u32,
     pub secure: bool,
+    pub wpa3: bool,
     pub known: bool,
     pub connected: bool,
     /// What Windows calls it; not always the name of the network.
@@ -50,6 +51,8 @@ pub enum Cmd {
     Refresh,
     /// Look around for networks and devices.
     Scan,
+    /// Read scan results after the asynchronous `WlanScan` finishes.
+    ReadScan,
     WifiPower(bool),
     BluetoothPower(bool),
     Connect(String, Option<String>),
@@ -93,9 +96,11 @@ impl Wlan {
             if WlanEnumInterfaces(h, None, &mut l) != 0 || l.is_null() {
                 return None;
             }
-            let found = (*l).dwNumberOfItems > 0;
-            if found {
-                w.interface = (*l).InterfaceInfo[0].InterfaceGuid;
+            let items = std::slice::from_raw_parts((*l).InterfaceInfo.as_ptr(), (*l).dwNumberOfItems as usize);
+            let picked = items.iter().find(|i| i.isState == wlan_interface_state_connected).or_else(|| items.iter().find(|i| i.isState != wlan_interface_state_not_ready)).or_else(|| items.first());
+            let found = picked.is_some();
+            if let Some(iface) = picked {
+                w.interface = iface.InterfaceGuid;
             }
             WlanFreeMemory(l as _);
             found.then_some(w)
@@ -119,6 +124,7 @@ impl Wlan {
                     ssid,
                     signal: n.wlanSignalQuality,
                     secure: n.bSecurityEnabled.as_bool(),
+                    wpa3: n.dot11DefaultAuthAlgorithm == DOT11_AUTH_ALGO_WPA3_SAE,
                     known: n.dwFlags & 2 != 0,
                     connected: n.dwFlags & 1 != 0,
                     profile: crate::util::text(&n.strProfileName),
@@ -129,6 +135,7 @@ impl Wlan {
                         o.known |= w.known;
                         // Two different ones can have the same name. Better to ask for a password in vain.
                         o.secure |= w.secure;
+                        o.wpa3 |= w.wpa3;
                         if o.profile.is_empty() {
                             o.profile = w.profile;
                         }
@@ -147,26 +154,29 @@ impl Wlan {
         let list = self.list().unwrap_or_default();
         // Gone since the list was shown.
         let Some(w) = list.iter().find(|w| w.ssid == ssid) else { return false };
-        let save = |xml: String, replace: bool| unsafe {
-            let mut why = 0;
-            WlanSetProfile(self.handle, &self.interface, 0, &HSTRING::from(xml), None, replace, None, &mut why);
+        let save = |xml: String, replace: bool| -> bool {
+            unsafe {
+                let mut why = 0;
+                WlanSetProfile(self.handle, &self.interface, 0, &HSTRING::from(xml), None, replace, None, &mut why) == 0
+            }
         };
         let name = match password {
             Some(p) => {
-                save(profile(ssid, p), true);
+                if !save(profile(ssid, p, w.wpa3), true) && w.wpa3 {
+                    let _ = save(profile(ssid, p, false), true);
+                }
                 ssid
             }
             None if w.known => &w.profile,
             None if !w.secure => {
-                save(profile(ssid, ""), false);
+                let _ = save(profile(ssid, "", false), false);
                 ssid
             }
             None => return false,
         };
         let name = HSTRING::from(name);
         let c = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: PCWSTR(name.as_ptr()), dot11BssType: dot11_BSS_type_any, ..Default::default() };
-        unsafe { WlanConnect(self.handle, &self.interface, &c, None) };
-        password.is_some()
+        unsafe { WlanConnect(self.handle, &self.interface, &c, None) == 0 && password.is_some() }
     }
     fn forget(&self, profile: &str) {
         unsafe {
@@ -181,10 +191,12 @@ impl Drop for Wlan {
         }
     }
 }
-fn profile(ssid: &str, password: &str) -> String {
+fn profile(ssid: &str, password: &str, wpa3: bool) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     let security = if password.is_empty() {
         "<authEncryption><authentication>open</authentication><encryption>none</encryption><useOneX>false</useOneX></authEncryption>".to_string()
+    } else if wpa3 {
+        format!("<authEncryption><authentication>WPA3SAE</authentication><encryption>AES</encryption><useOneX>false</useOneX><transitionMode xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v4\">true</transitionMode></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", esc(password))
     } else {
         format!("<authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", esc(password))
     };
@@ -264,6 +276,7 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
         let mut cmd = Cmd::Refresh;
         loop {
             let scan = matches!(cmd, Cmd::Scan);
+            let read_scan = matches!(cmd, Cmd::ReadScan);
             match cmd {
                 Cmd::WifiPower(on) => power(RadioKind::WiFi, on),
                 Cmd::BluetoothPower(on) => power(RadioKind::Bluetooth, on),
@@ -299,9 +312,12 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
             status(&mut net);
             let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
             (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
-            if scan {
+            if scan || read_scan {
                 if let Some(w) = Wlan::open() {
-                    unsafe { WlanScan(w.handle, &w.interface, None, None, None) };
+                    if scan {
+                        unsafe { WlanScan(w.handle, &w.interface, None, None, None) };
+                        later(&own, 2500, Cmd::ReadScan);
+                    }
                     match w.list() {
                         Ok(l) => (net.networks, net.blocked) = (l, false),
                         Err(e) => net.blocked = e == ERROR_ACCESS_DENIED.0,
@@ -333,9 +349,11 @@ fn later(tx: &Sender<Cmd>, ms: u64, c: Cmd) {
 mod tests {
     #[test]
     fn names_cannot_break_the_profile() {
-        let p = super::profile("a<b>&\"c", "p&<w");
-        assert!(p.contains("<name>a&lt;b&gt;&amp;&quot;c</name>") && p.contains("<keyMaterial>p&amp;&lt;w</keyMaterial>"));
-        let open = super::profile("open", "");
+        let p = super::profile("a<b>&\"c", "p&<w", false);
+        assert!(p.contains("<name>a&lt;b&gt;&amp;&quot;c</name>") && p.contains("<keyMaterial>p&amp;&lt;w</keyMaterial>") && p.contains("WPA2PSK"));
+        let p3 = super::profile("home", "secret", true);
+        assert!(p3.contains("WPA3SAE") && p3.contains("transitionMode"));
+        let open = super::profile("open", "", false);
         assert!(!open.contains("sharedKey") && open.contains(">manual<") && p.contains(">auto<"));
     }
 }
