@@ -401,7 +401,11 @@ impl App {
             }
             Act::Tool(action) => {
                 self.close(false);
-                crate::tools::launch::spawn(action);
+                if self.st.cfg.capture.enabled {
+                    crate::tools::launch::spawn(action);
+                } else {
+                    self.say(tr("Screen tools"), tr("Enable screen tools in Settings first"));
+                }
             }
             Act::Quit => self.quit(),
             Act::RestartExplorer => util::thread("explorer", || {

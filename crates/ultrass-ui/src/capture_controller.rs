@@ -157,12 +157,16 @@ fn process(img: BgraImage, mode: ScaleMode, settings: Settings) -> Result<Output
     drop(out.dib);
     let mut path = None;
     let mut recent = None;
-    if settings.autosave {
+    if settings.autosave || !settings.clipboard {
         match save(&out.image, &settings) {
             Ok((p, list)) => {
                 path = Some(p);
                 recent = Some(list);
-                detail.push_str(" · Kaydedildi");
+                detail.push_str(if settings.autosave {
+                    " · Kaydedildi"
+                } else {
+                    " · Pano kapalı, kaydedildi"
+                });
             }
             Err(_) => {
                 detail.push_str(" · Kayıt hatası");
@@ -709,10 +713,12 @@ mod tests {
 
     #[test]
     fn worker_builds_scaled_preview_without_clipboard_or_disk() {
+        let temp_dir = std::env::temp_dir().join(format!("smooth_ultrass_test_{}", std::process::id()));
         let settings = Settings {
             clipboard: false,
             autosave: false,
             sound: false,
+            folder: temp_dir.to_string_lossy().into_owned(),
             ..Settings::default()
         };
         let worker = jobs::spawn(move || {
@@ -737,7 +743,9 @@ mod tests {
                 };
                 assert_eq!((image.width, image.height), (64, 48));
                 assert_eq!((thumb.width, thumb.height), (64, 48));
-                assert!(ok && path.is_none());
+                // P1 safety guarantee: when both clipboard and autosave are off, fallback saves to disk.
+                assert!(ok && path.as_ref().is_some_and(|p| p.is_file()));
+                let _ = std::fs::remove_dir_all(&temp_dir);
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(5));

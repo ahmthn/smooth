@@ -75,11 +75,17 @@ impl CaptureCoordinator for ShellCaptureCoordinator {
                         elapsed += Duration::from_millis(100);
                         if elapsed >= RENEW_INTERVAL {
                             elapsed = Duration::ZERO;
-                            let _ = send_capture_message(
+                            match send_capture_message(
                                 &hb_pipe,
                                 &CaptureMessage::CaptureRenew { id },
                                 RENEW_TIMEOUT,
-                            );
+                            ) {
+                                Some(CaptureMessage::CaptureReady { id: ack }) if ack == id => {}
+                                _ => {
+                                    // Lease lost; stop renewing so we do not spam or hide failure.
+                                    break;
+                                }
+                            }
                         }
                     }
                 });

@@ -398,9 +398,9 @@ fn rows(l: &mut List, p: Page) {
                 "",
                 &[
                     ("PNG", fmt.starts_with("PNG"), Rc::new(|c| c.capture.format = "PNG (Kayıpsız Deflate)".into())),
-                    ("JPG", fmt.starts_with("JPG") || fmt.starts_with("JPEG"), Rc::new(|c| c.capture.format = "JPEG (Küçük Boyut)".into())),
-                    ("TIFF", fmt.starts_with("TIFF"), Rc::new(|c| c.capture.format = "TIFF (Kayıpsız Baskı)".into())),
-                    ("PDF", fmt.starts_with("PDF"), Rc::new(|c| c.capture.format = "PDF (Belge)".into())),
+                    ("BMP", fmt.starts_with("BMP"), Rc::new(|c| c.capture.format = "BMP (Ham Piksel - Sıkıştırmasız)".into())),
+                    ("TIFF", fmt.starts_with("TIF"), Rc::new(|c| c.capture.format = "TIFF (Kayıpsız Raw)".into())),
+                    ("SVG", fmt.starts_with("SVG"), Rc::new(|c| c.capture.format = "SVG (Gömülü PNG)".into())),
                 ],
             );
             l.button(tr("UltraSS Dashboard"), tr("History, annotation editor and pinned previews"), tr("Open"), Act::Tool(ultrass_protocol::ToolAction::Dashboard));

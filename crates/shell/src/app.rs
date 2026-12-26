@@ -1499,6 +1499,7 @@ impl App {
             if game {
                 self.close(false);
                 keys::stop();
+                self.zoomer = None;
             } else {
                 self.take_over();
             }

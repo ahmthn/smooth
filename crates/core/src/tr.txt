@@ -132,6 +132,7 @@ Remapping pauses while typing here = Burada yazarken eşleme duraklatılır
 Press Enter to add the rule = Kuralı eklemek için Enter'a bas
 Invalid key mapping = Geçersiz tuş eşlemesi
 Example: <multiply> and <delete> = Örnek: <multiply> ve <delete>
+Enable screen tools in Settings first = Önce Ayarlar'dan ekran araçlarını etkinleştir
 Quit = Çıkış
 Lock = Kilitle
 Sleep = Uyku

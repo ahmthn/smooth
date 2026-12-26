@@ -132,6 +132,7 @@ Remapping pauses while typing here = Mapowanie wstrzymane podczas wpisywania
 Press Enter to add the rule = Naciśnij Enter, aby dodać regułę
 Invalid key mapping = Nieprawidłowe mapowanie klawiszy
 Example: <multiply> and <delete> = Przykład: <multiply> i <delete>
+Enable screen tools in Settings first = Najpierw włącz narzędzia ekranu w Ustawieniach
 Quit = Zakończ
 Lock = Zablokuj
 Sleep = Uśpij

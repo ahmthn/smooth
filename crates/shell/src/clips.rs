@@ -102,10 +102,10 @@ impl App {
         if !db_path.is_file() {
             return;
         }
-        if smooth_platform::sqlite::Db::open(&db_path).is_none() {
-            return;
-        }
-        let pins = smooth_platform::pin_import::load_legacy_pins(&db_path);
+        let pins = match smooth_platform::pin_import::load_legacy_pins_checked(&db_path) {
+            Ok(pins) => pins,
+            Err(_) => return,
+        };
         let before = self.st.stash.items.clone();
         let mut imported = 0usize;
         for pin in pins {

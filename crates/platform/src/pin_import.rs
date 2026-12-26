@@ -52,14 +52,19 @@ fn decode_pin(row: RawRow) -> Option<LegacyPin> {
     Some(LegacyPin { kind, at })
 }
 
-pub fn load_legacy_pins(db_path: &Path) -> Vec<LegacyPin> {
+pub fn load_legacy_pins_checked(db_path: &Path) -> std::result::Result<Vec<LegacyPin>, &'static str> {
     if !db_path.is_file() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Some(db) = Db::open(db_path) else { return Vec::new() };
-    let Some(columns) = db.rows(c"PRAGMA table_info(pins)", 0) else { return Vec::new() };
-    let Some(sql) = select_pins(&columns) else { return Vec::new() };
-    db.raw_rows(sql, 0).unwrap_or_default().into_iter().filter_map(decode_pin).collect()
+    let db = Db::open(db_path).ok_or("failed to open legacy pins db")?;
+    let columns = db.rows(c"PRAGMA table_info(pins)", 0).ok_or("failed to inspect legacy pins schema")?;
+    let Some(sql) = select_pins(&columns) else { return Ok(Vec::new()) };
+    let rows = db.raw_rows(sql, 0).ok_or("failed to query legacy pins")?;
+    Ok(rows.into_iter().filter_map(decode_pin).collect())
+}
+
+pub fn load_legacy_pins(db_path: &Path) -> Vec<LegacyPin> {
+    load_legacy_pins_checked(db_path).unwrap_or_default()
 }
 
 #[cfg(test)]
