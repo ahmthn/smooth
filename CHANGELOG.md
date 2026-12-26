@@ -3,6 +3,18 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.5.1
+
+### New
+
+- Automatic updates now check this fork (`ahmthn/smooth`) directly.
+- Full Turkish (`tr`) localization, native Antigravity (`agy` CLI) and live Codex (`app-server` RPC) AI quota tracking, native Mobile Hotspot quick tile, themed quarter-circle Show Desktop corner, auto-closing panels on pointer leave, and optional native Windows toast banner suppression.
+
+### Better
+
+- Reduced idle CPU usage by ~65%: restored 1.5 s notification polling with instant banner-triggered lookup, narrowed banner hooks to `ShellExperienceHost`/`ShellHost` PIDs, added 5-minute caching with metadata checks for Codex/Antigravity limits, and removed redundant network/panel wakeups.
+- Refined auto-hide bar wave animation, async Wi-Fi scan refresh with WPA3-SAE support, and LCD brightness fallback.
+
 ## 0.5.0
 
 ### New
