@@ -1,0 +1,13 @@
+pub mod capture_controller;
+pub mod color_picker;
+pub mod compositor;
+pub mod dashboard;
+pub mod editor_window;
+pub mod jobs;
+pub mod ocr_selection;
+pub mod ocr_window;
+pub mod pin_window;
+pub mod snipper;
+pub mod theme;
+pub mod toast;
+pub mod widgets;
