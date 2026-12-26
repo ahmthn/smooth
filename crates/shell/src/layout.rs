@@ -26,7 +26,7 @@ pub fn desktop_rect(st: &State, ctx: Ctx) -> Rect {
 
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
-pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>, order_override: Option<&[Island]>) -> Vec<(Island, Rect)> {
+pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f32, f32))>, order_override: Option<&[Island]>, keep_visible: Option<Island>) -> Vec<(Island, Rect)> {
     let order = order_override.unwrap_or(&st.cfg.bar.order);
     let mid = order.iter().position(|i| *i == Island::Pill).unwrap_or(0);
     let mut items: Vec<_> = order.iter().map(|i| Item { kind: *i, w: if *i == Island::Apps { 0.0 } else { bar::size(st, sh, *ctx, *i).0 } }).collect();
@@ -43,7 +43,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         }
         // Too tight: apps matter more than the widgets, and those furthest from the pill go first.
         let far = |i: &Item<Island>| order.iter().position(|o| *o == i.kind).unwrap_or(mid).abs_diff(mid);
-        let Some(out) = items.iter().filter(|i| !i.kind.fixed()).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
+        let Some(out) = items.iter().filter(|i| !i.kind.fixed() && keep_visible != Some(i.kind)).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
         items.retain(|i| i.kind != out);
     }
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
@@ -121,19 +121,19 @@ mod tests {
     fn tray_only_takes_space_for_visible_pins() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1920.0, 1080.0);
-        let original = islands(&st, &sh, &mut ctx, None, None);
+        let original = islands(&st, &sh, &mut ctx, None, None, None);
         st.cfg.bar.toggle_tray_pin("app:chat:1");
-        assert_eq!(islands(&st, &sh, &mut ctx, None, None), original);
+        assert_eq!(islands(&st, &sh, &mut ctx, None, None, None), original);
         let mut icon = smooth_platform::tray::Icon::default();
         icon.pin_key = "app:chat:1".into();
         icon.image = Some(smooth_platform::image::Pixels { w: 1, h: 1, bgra: vec![255; 4] }.into());
         st.tray.push(icon);
-        let shown = islands(&st, &sh, &mut ctx, None, None);
+        let shown = islands(&st, &sh, &mut ctx, None, None, None);
         assert!(shown.iter().any(|(i, r)| *i == Island::Tray && r.w > 0.0));
         st.tray[0].hidden = true;
-        assert_eq!(islands(&st, &sh, &mut ctx, None, None), original);
+        assert_eq!(islands(&st, &sh, &mut ctx, None, None, None), original);
         st.tray[0].hidden = false;
-        assert_eq!(islands(&st, &sh, &mut ctx, None, None), shown);
+        assert_eq!(islands(&st, &sh, &mut ctx, None, None, None), shown);
         for i in 2..=30 {
             let mut other = st.tray[0].clone();
             other.pin_key = format!("app:chat:{i}");
@@ -150,7 +150,7 @@ mod tests {
         for (w, h) in [(1920.0, 1080.0), (2560.0, 1440.0), (1366.0, 768.0), (1080.0, 1920.0)] {
             for grown in [None, Some((Island::Pill, (456.0, 700.0))), Some((Island::Status, (384.0, 500.0)))] {
                 let (mut ctx, st) = screen(w, h);
-                let v = islands(&st, &sh, &mut ctx, grown, None);
+                let v = islands(&st, &sh, &mut ctx, grown, None, None);
                 assert!(v.iter().any(|i| i.0 == Island::Pill));
                 if let Some((i, s)) = grown {
                     let r = v.iter().find(|x| x.0 == i).unwrap().1;
@@ -169,7 +169,7 @@ mod tests {
             let (mut ctx, mut st) = screen(w, h);
             for edge in [Edge::Bottom, Edge::Top] {
                 st.cfg.bar.edge = edge;
-                let row = islands(&st, &sh, &mut ctx, None, None);
+                let row = islands(&st, &sh, &mut ctx, None, None, None);
                 for (_, from) in &row {
                     for size in [(640.0, 740.0), (800.0, 478.0), (384.0, 500.0)] {
                         let r = popover(&st, ctx, *from, size);
@@ -204,7 +204,7 @@ mod tests {
         st.cfg.bar.order = Island::ALL.to_vec();
         for w in [1920.0, 1366.0, 1080.0, 800.0] {
             let mut ctx = screen(w, 900.0).0;
-            let v = islands(&st, &sh, &mut ctx, None, None);
+            let v = islands(&st, &sh, &mut ctx, None, None, None);
             for must in [Island::Pill, Island::Status, Island::Apps] {
                 assert!(v.iter().any(|i| i.0 == must), "{must:?} on {w}");
             }
@@ -218,13 +218,13 @@ mod tests {
         for order in [vec![Island::Pill, Island::Status, Island::Apps, Island::Cpu], vec![Island::Cpu, Island::Status, Island::Apps, Island::Pill]] {
             let (mut ctx, mut st) = screen(1920.0, 1080.0);
             st.cfg.bar.order = order.clone();
-            let v = islands(&st, &sh, &mut ctx, None, None);
+            let v = islands(&st, &sh, &mut ctx, None, None, None);
             let got: Vec<Island> = v.iter().map(|(i, _)| *i).collect();
             assert_eq!(got, order);
             for (i, r) in &v {
                 assert!(r.x >= MARGIN && r.right() <= 1920.0 - MARGIN, "{i:?} {r:?}");
             }
-            let grown = islands(&st, &sh, &mut ctx, Some((Island::Pill, (456.0, 600.0))), None);
+            let grown = islands(&st, &sh, &mut ctx, Some((Island::Pill, (456.0, 600.0))), None, None);
             let pill_r = grown.iter().find(|(i, _)| *i == Island::Pill).unwrap().1;
             assert!(pill_r.x >= 0.0 && pill_r.right() <= 1920.0);
         }

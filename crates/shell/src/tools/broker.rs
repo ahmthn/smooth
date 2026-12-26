@@ -33,7 +33,7 @@ pub fn start(link: Link) -> BrokerHandle {
                     rx.recv_timeout(Duration::from_millis(1200)).unwrap_or_else(|_| CaptureMessage::CaptureFailed { id, reason: "Smooth yanıt vermedi".into() })
                 }
                 CaptureMessage::CaptureFinished { id } => {
-                    link.send(Msg::ToolFinished { id });
+                    link.send(Msg::ToolFinished { id, pid: client_pid });
                     CaptureMessage::CaptureReady { id }
                 }
                 _ => CaptureMessage::CaptureFailed { id: 0, reason: "Unsupported message".into() },

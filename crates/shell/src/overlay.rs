@@ -183,8 +183,12 @@ pub struct Overlay {
     unseen: bool,
     /// Something is full screen here, and the edge belongs to it.
     kept_off: bool,
+    /// Input window hidden for game mode (`vanish`).
+    vanished: bool,
     /// Temporarily hidden while `smooth --tool` grabs a raw desktop frame.
     capture_suspended: bool,
+    /// Tracks which island was held on the previous refresh so its lift is cleanly reset on drop/cancel.
+    last_held_island: Option<Island>,
     hide_at: Option<Instant>,
 }
 
@@ -244,7 +248,9 @@ impl Overlay {
             alone: false,
             unseen: false,
             kept_off: false,
+            vanished: false,
             capture_suspended: false,
+            last_held_island: None,
             hide_at: None,
         };
         win::visible(show, true);
@@ -321,8 +327,9 @@ impl Overlay {
         let (panel, menu, tip) = (mine(&shown.panel), mine(&shown.menu), mine(&shown.picker).or_else(|| mine(&shown.tip)));
         let grown = panel.as_ref().and_then(|p| Some((grows_from(st, &p.what)?, views::size(st, &sh, self.ctx, &p.what))));
         let mine_held = shown.held.as_ref().filter(|h| h.monitor == self.m.id);
+        let prev_held = std::mem::replace(&mut self.last_held_island, mine_held.map(|h| h.island));
         let order_override = mine_held.map(|h| h.order.as_slice());
-        let mut places = layout::islands(st, &sh, &mut self.ctx, grown, order_override);
+        let mut places = layout::islands(st, &sh, &mut self.ctx, grown, order_override, mine_held.map(|h| h.island));
         // Adding a pin changes the width of the whole bar. Keep the switches under the pointer.
         if matches!(panel.as_ref().map(|p| &p.what), Some(What::Quick(Quick::Tray))) {
             let old = self.surface(Slot::Bar(Island::Status)).filter(|s| s.what == What::Quick(Quick::Tray));
@@ -390,7 +397,7 @@ impl Overlay {
                             self.bars.Children()?.Remove(&c.visual)?;
                             self.bars.Children()?.InsertAtTop(&c.visual)?;
                         }
-                    } else if *i == Island::Apps && shown.held.is_none() {
+                    } else if prev_held == Some(*i) {
                         s.glass.lift(0.0, motion.feedback())?;
                     }
                     if *i == Island::Apps {
@@ -859,7 +866,7 @@ impl Overlay {
         self.capture_suspended = false;
         let show_on = self.side != Side::Gone || self.hide_at.is_some();
         win::visible(self.show, show_on);
-        win::visible(self.input, !self.kept_off);
+        win::visible(self.input, !self.vanished);
         self.mask(st);
         self.raise();
     }
@@ -954,7 +961,8 @@ impl Overlay {
         }
     }
     /// For games: not even the thread at the edge stays.
-    pub fn vanish(&self, gone: bool) {
+    pub fn vanish(&mut self, gone: bool) {
+        self.vanished = gone;
         if self.capture_suspended {
             return;
         }

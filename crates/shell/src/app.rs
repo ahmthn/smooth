@@ -1113,12 +1113,23 @@ impl App {
                 unsafe {
                     let _ = windows::Win32::Graphics::Dwm::DwmFlush();
                 }
-                crate::tools::capture::spawn_process_watcher(pid, id, self.link.clone());
+                if reply.send(ultrass_protocol::CaptureMessage::CaptureReady { id }).is_err() {
+                    // Broker already timed out; restore overlays immediately instead of stranding the bar.
+                    self.tool_capture = None;
+                    for s in &mut self.screens {
+                        s.resume_after_capture(&self.st);
+                    }
+                    self.dirty |= topic::VIEW;
+                    return;
+                }
+                let cancel = crate::tools::capture::spawn_process_watcher(pid, id, self.link.clone());
+                if let Some(lease) = self.tool_capture.as_mut() {
+                    lease.set_watcher_cancel(cancel);
+                }
                 self.later(Tick::ToolCaptureTimeout, crate::tools::capture::LEASE_DURATION.as_millis() as u64);
-                let _ = reply.send(ultrass_protocol::CaptureMessage::CaptureReady { id });
             }
-            Msg::ToolFinished { id } => {
-                if crate::tools::capture::finish(&mut self.tool_capture, id) {
+            Msg::ToolFinished { id, pid } => {
+                if crate::tools::capture::finish(&mut self.tool_capture, pid, id) {
                     self.cancel(Tick::ToolCaptureTimeout);
                     for s in &mut self.screens {
                         s.resume_after_capture(&self.st);
@@ -1126,8 +1137,8 @@ impl App {
                     self.dirty |= topic::VIEW;
                 }
             }
-            Msg::ToolDisconnected { id } => {
-                if crate::tools::capture::disconnect(&mut self.tool_capture, id) {
+            Msg::ToolDisconnected { id, pid } => {
+                if crate::tools::capture::disconnect(&mut self.tool_capture, pid, id) {
                     self.cancel(Tick::ToolCaptureTimeout);
                     for s in &mut self.screens {
                         s.resume_after_capture(&self.st);
@@ -1412,7 +1423,7 @@ impl App {
             } else {
                 self.take_over();
             }
-            for s in &self.screens {
+            for s in &mut self.screens {
                 s.vanish(game);
             }
             self.dirty |= topic::CLOCK;

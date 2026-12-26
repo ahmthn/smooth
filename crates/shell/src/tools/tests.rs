@@ -1,5 +1,5 @@
 use super::action::ToolAction;
-use super::capture::{disconnect, expire_if_due, finish, try_begin, CaptureLease, LEASE_DURATION};
+use super::capture::{disconnect, expire_if_due, finish, try_begin, LEASE_DURATION};
 use std::time::{Duration, Instant};
 use ultrass_platform::{ipc, single_instance};
 
@@ -46,17 +46,19 @@ fn busy_rejects_second_capture() {
     let mut slot = None;
     assert!(try_begin(&mut slot, 1, 100, now));
     assert!(!try_begin(&mut slot, 2, 200, now + Duration::from_secs(1)));
-    assert_eq!(slot, Some(CaptureLease { id: 1, pid: 100, deadline: now + LEASE_DURATION }));
+    let lease = slot.as_ref().unwrap();
+    assert_eq!((lease.id, lease.pid, lease.deadline), (1, 100, now + LEASE_DURATION));
 }
 
 #[test]
 fn stale_finish_ignored() {
     let mut slot = None;
     assert!(try_begin(&mut slot, 2, 100, Instant::now()));
-    assert!(!finish(&mut slot, 1));
-    assert!(finish(&mut slot, 2));
+    assert!(!finish(&mut slot, 100, 1));
+    assert!(!finish(&mut slot, 999, 2));
+    assert!(finish(&mut slot, 100, 2));
     assert!(slot.is_none());
-    assert!(!finish(&mut slot, 2));
+    assert!(!finish(&mut slot, 100, 2));
 }
 
 #[test]
@@ -76,8 +78,9 @@ fn disconnect_recovers_active_lease() {
     let now = Instant::now();
     let mut slot = None;
     assert!(try_begin(&mut slot, 1, 100, now));
-    assert!(!disconnect(&mut slot, 2));
-    assert!(disconnect(&mut slot, 1));
+    assert!(!disconnect(&mut slot, 100, 2));
+    assert!(!disconnect(&mut slot, 200, 1));
+    assert!(disconnect(&mut slot, 100, 1));
     assert!(slot.is_none());
     assert!(try_begin(&mut slot, 2, 200, now));
 }
@@ -89,7 +92,8 @@ fn expired_lease_allows_new_capture() {
     assert!(try_begin(&mut slot, 1, 100, now));
     let next = now + LEASE_DURATION;
     assert!(try_begin(&mut slot, 2, 200, next));
-    assert!(!disconnect(&mut slot, 1));
-    assert!(!finish(&mut slot, 1));
-    assert_eq!(slot, Some(CaptureLease { id: 2, pid: 200, deadline: next + LEASE_DURATION }));
+    assert!(!disconnect(&mut slot, 100, 1));
+    assert!(!finish(&mut slot, 100, 1));
+    let lease = slot.as_ref().unwrap();
+    assert_eq!((lease.id, lease.pid, lease.deadline), (2, 200, next + LEASE_DURATION));
 }

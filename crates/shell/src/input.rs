@@ -413,6 +413,11 @@ impl App {
             win::capture(None);
             return self.let_go();
         }
+        if matches!(self.grab, Grab::Island { .. } | Grab::IslandPending { .. }) {
+            // A second mouse button cancels active or pending island reorder cleanly.
+            self.cancel_island_drag();
+            return;
+        }
         let (rx, ry) = (x, y);
         let (x, y) = self.screens[n].point(x, y);
         self.point(n, Some((x, y)));
@@ -569,17 +574,19 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
-            Grab::IslandPending { win, island, place, label, .. } if win == h && button == Button::Left => {
+            Grab::IslandPending { win, island, place, label, deadline, .. } if win == h && button == Button::Left => {
                 self.cancel(Tick::IslandHold);
                 let slot = Slot::Bar(island);
                 self.squeeze(n, slot, false);
                 if let (Some(place), Some(label)) = (place, label) {
                     self.feel(n, slot, place, None);
-                    let hit = self.screens[n].hit(&self.st, x, y);
-                    if let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) {
-                        if hit == Some((slot, Some(place))) && spot.label == label {
-                            let at = At { monitor, slot, from, x, y };
-                            self.act(spot.act, at);
+                    if Instant::now() < deadline {
+                        let hit = self.screens[n].hit(&self.st, x, y);
+                        if let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) {
+                            if hit == Some((slot, Some(place))) && spot.label == label {
+                                let at = At { monitor, slot, from, x, y };
+                                self.act(spot.act, at);
+                            }
                         }
                     }
                 }

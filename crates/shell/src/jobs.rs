@@ -77,10 +77,12 @@ pub enum Msg {
     /// Integrated tool process finished raw screen capture.
     ToolFinished {
         id: u64,
+        pid: u32,
     },
     /// Integrated tool process exited or disconnected mid-capture.
     ToolDisconnected {
         id: u64,
+        pid: u32,
     },
 }
 
