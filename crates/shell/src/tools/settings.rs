@@ -94,6 +94,27 @@ fn migrate_from(cfg: &mut Config, dir: &Path, legacy: Option<&Path>) -> bool {
     true
 }
 
+/// Imports capture preferences saved by the UltraSS Dashboard back into Smooth's
+/// `Config` without triggering an echo sync. Returns `true` only if any field changed.
+pub fn import_runtime_settings(cfg: &mut Config, data_dir: &Path) -> bool {
+    let Ok(s) = Settings::load_from(&runtime_path(data_dir)) else { return false };
+    let before = cfg.capture.clone();
+    cfg.capture.scale = s.scale.clone();
+    cfg.capture.format = s.fmt.clone();
+    cfg.capture.delay_secs = s.delay_seconds().min(10);
+    cfg.capture.clipboard = s.clipboard;
+    cfg.capture.autosave = s.autosave;
+    cfg.capture.hide_dashboard = s.hide;
+    cfg.capture.sound = s.sound;
+    cfg.capture.magnifier = s.magnifier;
+    cfg.capture.ocr_mode = match s.ocr_mode {
+        OcrMode::Direct => "direct".into(),
+        OcrMode::Interactive => "interactive".into(),
+    };
+    cfg.capture.folder = if Path::new(&s.folder) == default_folder(data_dir) { String::new() } else { s.folder };
+    cfg.capture != before
+}
+
 struct Update {
     dir: PathBuf,
     capture: CaptureCfg,
@@ -280,6 +301,34 @@ mod tests {
         assert_eq!(imported.capture, cfg.capture);
         assert_eq!(imported.keyboard, cfg.keyboard);
         assert_eq!(imported.zoom, cfg.zoom);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn import_runtime_settings_syncs_dashboard_edits_without_loop() {
+        let dir = temp_dir("import_runtime");
+        let path = runtime_path(&dir);
+        let mut settings = Settings::default();
+        settings.clipboard = false;
+        settings.autosave = true;
+        settings.sound = false;
+        settings.magnifier = true;
+        settings.ocr_mode = OcrMode::Direct;
+        settings.fmt = "BMP (Ham Piksel - Sıkıştırmasız)".into();
+        settings.folder = default_folder(&dir).to_string_lossy().into_owned();
+        settings.save_to(&path).unwrap();
+
+        let mut cfg = Config::default();
+        assert!(import_runtime_settings(&mut cfg, &dir));
+        assert!(!cfg.capture.clipboard);
+        assert!(cfg.capture.autosave);
+        assert!(!cfg.capture.sound);
+        assert!(cfg.capture.magnifier);
+        assert_eq!(cfg.capture.ocr_mode, "direct");
+        assert_eq!(cfg.capture.format, "BMP (Ham Piksel - Sıkıştırmasız)");
+        assert!(cfg.capture.folder.is_empty());
+        // Second call with identical file is a no-op (prevents echo loop).
+        assert!(!import_runtime_settings(&mut cfg, &dir));
         fs::remove_dir_all(dir).unwrap();
     }
 }

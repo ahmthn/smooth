@@ -185,6 +185,7 @@ pub struct DashboardWindow {
     pub last_saved_path: Option<PathBuf>,
     pub pending: Option<Request>,
     pub should_close: bool,
+    pub settings_dirty: bool,
 }
 
 impl DashboardWindow {
@@ -261,6 +262,7 @@ impl DashboardWindow {
             last_saved_path: None,
             pending: None,
             should_close: false,
+            settings_dirty: false,
         };
         dash.paint();
         Ok(dash)
@@ -273,8 +275,10 @@ impl DashboardWindow {
         }
     }
 
-    pub fn save_settings(&self) {
-        let _ = self.settings.save_default();
+    pub fn save_settings(&mut self) {
+        if self.settings.save_default().is_ok() {
+            self.settings_dirty = true;
+        }
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>, ok: bool) {

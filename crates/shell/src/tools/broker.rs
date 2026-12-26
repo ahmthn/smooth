@@ -41,6 +41,10 @@ pub fn start(link: Link) -> BrokerHandle {
                     link.send(Msg::ToolFinished { id, pid: client_pid });
                     CaptureMessage::CaptureReady { id }
                 }
+                CaptureMessage::SettingsChanged => {
+                    link.send(Msg::ToolSettingsChanged);
+                    CaptureMessage::CaptureReady { id: 0 }
+                }
                 _ => CaptureMessage::CaptureFailed { id: 0, reason: "Unsupported message".into() },
             };
             (response, true)

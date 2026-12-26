@@ -197,6 +197,7 @@ pub enum CaptureMessage {
         id: u64,
         reason: String,
     },
+    SettingsChanged,
     Busy,
 }
 
@@ -248,6 +249,7 @@ mod tests {
             CaptureMessage::prepare(7, 1234),
             CaptureMessage::CaptureRenew { id: 7 },
             CaptureMessage::CaptureFinished { id: 7 },
+            CaptureMessage::SettingsChanged,
         ] {
             let json = serde_json::to_string(&msg).unwrap();
             assert_eq!(serde_json::from_str::<CaptureMessage>(&json).unwrap(), msg);

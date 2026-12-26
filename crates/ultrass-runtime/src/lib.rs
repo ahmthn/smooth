@@ -222,6 +222,24 @@ pub fn run_tool_action(data_root: PathBuf, action: ToolAction, shell_running: bo
         for ev in drain_dash_events() {
             if let Some(d) = dashboard.as_ref() {
                 d.borrow_mut().handle_event(ev);
+                let dirty = {
+                    let mut dm = d.borrow_mut();
+                    let was = dm.settings_dirty;
+                    dm.settings_dirty = false;
+                    was
+                };
+                if dirty {
+                    let pipe = tool_shell_pipe_name();
+                    std::thread::spawn(move || {
+                        if pipe_exists(&pipe) {
+                            let _ = send_capture_message(
+                                &pipe,
+                                &CaptureMessage::SettingsChanged,
+                                FINISH_TIMEOUT,
+                            );
+                        }
+                    });
+                }
                 let request = d.borrow_mut().pending.take();
                 if let Some(request) = request {
                     controller.start(request, Some(d), None);

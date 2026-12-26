@@ -90,6 +90,8 @@ pub enum Msg {
         id: u64,
         pid: u32,
     },
+    /// Integrated tool Dashboard saved capture settings; reload into Smooth config.
+    ToolSettingsChanged,
 }
 
 /// A way back to the interface's thread, which it wakes up.
