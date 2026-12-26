@@ -1,6 +1,7 @@
 //! Settings. One TOML file; anything missing or wrong falls back to its default.
 use crate::color::Color;
 use crate::feeds::Town;
+use crate::tools_config::{CaptureCfg, KeyboardCfg, SpotifyCfg, ZoomCfg};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -129,6 +130,10 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+    pub capture: CaptureCfg,
+    pub keyboard: KeyboardCfg,
+    pub spotify: SpotifyCfg,
+    pub zoom: ZoomCfg,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -425,6 +430,10 @@ impl Config {
             games: section(&t, "games"),
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
+            capture: section(&t, "capture"),
+            keyboard: section(&t, "keyboard"),
+            spotify: section(&t, "spotify"),
+            zoom: section(&t, "zoom"),
         };
         c.repair();
         c
@@ -443,6 +452,7 @@ impl Config {
             self.look.accent.clear();
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
+        self.capture.repair();
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
     }
     pub fn load(path: &Path) -> Config {

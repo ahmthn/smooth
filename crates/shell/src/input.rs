@@ -1244,6 +1244,21 @@ impl App {
                     wins::activate(h);
                 }
             }
+            Key::Tool(hk) => {
+                use smooth_platform::keys::ToolHotkey;
+                use ultrass_protocol::ToolAction;
+                let action = match hk {
+                    ToolHotkey::Region => Some(ToolAction::Snip),
+                    ToolHotkey::Fullscreen => Some(ToolAction::Fullscreen),
+                    ToolHotkey::ActiveWindow(_) | ToolHotkey::ColorPicker | ToolHotkey::Scroll | ToolHotkey::Ocr => {
+                        // Phase 5 extends ToolAction with Ocr/Scroll/Window/ColorPicker; Dashboard fallback until then.
+                        Some(ToolAction::Dashboard)
+                    }
+                };
+                if let Some(action) = action {
+                    crate::tools::launch::spawn(action);
+                }
+            }
         }
     }
     fn choose(&mut self, by: isize) {

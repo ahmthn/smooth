@@ -1272,6 +1272,33 @@ impl App {
         self.look_around();
     }
 
+    fn tools_key_config(&self) -> keys::ToolsKeyConfig {
+        let cfg = &self.st.cfg;
+        let cap = &cfg.capture;
+        let opt = |enabled: bool, raw: &str| (cap.enabled && enabled && !raw.trim().is_empty()).then(|| raw.to_string());
+        keys::ToolsKeyConfig {
+            spotify_enabled: cfg.spotify.enabled,
+            spotify_restore_volume: cfg.spotify.restore_volume,
+            remap_enabled: cfg.keyboard.enabled,
+            remap_paused: false,
+            remap_rules: cfg
+                .keyboard
+                .mappings
+                .iter()
+                .map(|m| keys::RemapRule { src: m.src.clone(), dst: m.dst.clone(), enabled: m.enabled })
+                .collect(),
+            hotkeys: keys::HotkeyBindings {
+                spotify_enabled: cfg.spotify.enabled,
+                region: opt(cap.hk_region_enabled, &cap.hk_region),
+                fullscreen: opt(cap.hk_full_enabled, &cap.hk_full),
+                window: opt(cap.hk_window_enabled, &cap.hk_window),
+                color: opt(cap.hk_color_enabled, &cap.hk_color),
+                scroll: opt(cap.hk_scroll_enabled, &cap.hk_scroll),
+                ocr: opt(cap.hk_ocr_enabled, &cap.hk_ocr),
+            },
+        }
+    }
+
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
         let g = &self.st.cfg.general;
@@ -1284,7 +1311,17 @@ impl App {
         // The list of Windows does the job when ours has nothing to show.
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
-        if on && !self.game && (g.win_key || g.alt_tab || g.media_keys || clips) {
+        let tools_keys = self.tools_key_config();
+        let need_tools_keys = tools_keys.spotify_enabled
+            || (tools_keys.remap_enabled && tools_keys.remap_rules.iter().any(|r| r.enabled))
+            || tools_keys.hotkeys.region.is_some()
+            || tools_keys.hotkeys.fullscreen.is_some()
+            || tools_keys.hotkeys.window.is_some()
+            || tools_keys.hotkeys.color.is_some()
+            || tools_keys.hotkeys.scroll.is_some()
+            || tools_keys.hotkeys.ocr.is_some();
+        keys::reconfigure(tools_keys);
+        if on && !self.game && (g.win_key || g.alt_tab || g.media_keys || clips || need_tools_keys) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2117,7 +2154,7 @@ impl App {
             let g = &c.general;
             (g.replace_taskbar, g.win_key, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, c.bar.reserve_space, c.bar.hide)
         };
-        if g(&was) != g(&now) {
+        if g(&was) != g(&now) || was.capture != now.capture || was.keyboard != now.keyboard || was.spotify != now.spotify || was.zoom != now.zoom {
             self.take_over();
             self.look_around();
         }
