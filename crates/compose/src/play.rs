@@ -245,6 +245,11 @@ impl Touch {
         visual.SetOpacity(0.0)?;
         Ok(Touch { visual, size })
     }
+    /// Update the edge glow colour when the theme, accent, or wallpaper changes.
+    pub fn set_color(&self, col: Color) -> Result<()> {
+        let c = self.visual.Compositor()?;
+        self.visual.SetBrush(&light(&c, col)?)
+    }
     /// Light up around a point and go out again.
     pub fn at(&self, x: f32, y: f32, time: Duration) -> Result<()> {
         if time.is_zero() {
