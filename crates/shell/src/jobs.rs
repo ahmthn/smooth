@@ -306,7 +306,7 @@ pub fn weather(link: &Link, t: &Town) {
     thread("weather", move || link.send(Msg::Weather(os::web::get(&url).ok().and_then(|j| feeds::weather(&j)))));
 }
 pub fn towns(link: &Link, name: &str) {
-    let lang = if smooth_core::i18n::polish() { "pl" } else { "en" };
+    let lang = smooth_core::i18n::lang_code();
     let url = format!("https://geocoding-api.open-meteo.com/v1/search?count=6&language={lang}&name={}", smooth_core::search::encode(name));
     let link = link.clone();
     thread("towns", move || link.send(Msg::Towns(os::web::get(&url).map(|j| feeds::towns(&j)).unwrap_or_default())));
@@ -389,6 +389,9 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         if cfg.codex {
             all.extend(codex());
         }
+        if cfg.antigravity {
+            all.extend(antigravity());
+        }
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
         // It reads all accounts together, so one that stayed behind was removed there.
@@ -412,7 +415,8 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
         all.sort_by_key(|p| match p.id.as_str() {
             "claude" => 0,
             "codex" => 1,
-            _ => 2 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
+            "antigravity" => 2,
+            _ => 3 + maker.iter().position(|m| *m == p.maker).unwrap_or(0),
         });
         link.send(Msg::Limits(all, found));
     });
@@ -429,6 +433,59 @@ fn fetched(url: &str) -> String {
     kept.push((url.into(), Instant::now(), text.clone()));
     text
 }
+fn agy_exe() -> Option<PathBuf> {
+    let mut candidates = vec![];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join(r"agy\bin\agy.exe"));
+    }
+    if let Some(home) = std::env::var_os("USERPROFILE") {
+        candidates.push(PathBuf::from(home).join(r".local\bin\agy.exe"));
+    }
+    if let Some(p) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(p);
+    }
+    std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join("agy.exe")).find(|p| p.is_file()))
+}
+
+/// Antigravity quotas via the official `agy usage --json` CLI, cached for five minutes.
+fn antigravity() -> Option<Plan> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static KEPT: Mutex<Option<(Instant, u64, Option<Plan>)>> = Mutex::new(None);
+    let prev = {
+        let kept = KEPT.lock().unwrap();
+        if let Some((at, ttl, plan)) = kept.as_ref() {
+            if at.elapsed().as_secs() < *ttl {
+                return plan.clone();
+            }
+            plan.clone()
+        } else {
+            None
+        }
+    };
+    let Some(exe) = agy_exe() else {
+        *KEPT.lock().unwrap() = Some((Instant::now(), 60, None));
+        return None;
+    };
+    let fresh = Command::new(&exe)
+        .args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| usage::antigravity(&String::from_utf8_lossy(&o.stdout), os::util::now()));
+    let (ttl, result) = match fresh {
+        Some(p) => (290, Some(p)),
+        None => (60, prev),
+    };
+    *KEPT.lock().unwrap() = Some((Instant::now(), ttl, result.clone()));
+    result
+}
+
 fn codex() -> Option<Plan> {
     use std::io::{Read, Seek, SeekFrom};
     let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
