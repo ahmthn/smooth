@@ -123,13 +123,16 @@ fn wide(ui: &mut Ui, r: Rect, glyph: char, title: &str, sub: &str, on: bool, act
     ui.text(sub, rect(a.x, a.cy() + 1.0, a.w, 16.0), 11.5, 400, c.dim);
 }
 
-fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: Act) {
+fn small(ui: &mut Ui, r: Rect, glyph: char, label: &str, on: Option<bool>, act: Act, alt: Option<Act>) {
     let c = ui.c;
     let lit = on == Some(true);
     ui.p.fill(r, 15.0, if lit { c.accent } else { c.card });
     ui.p.icon(glyph, rect(r.x, r.y + 9.0, r.w, 24.0), 17.0, if lit { c.on_accent } else { c.text });
     ui.center(label, rect(r.x + 3.0, r.bottom() - 25.0, r.w - 6.0, 16.0), 10.8, 400, if lit { c.on_accent } else { c.dim });
     let s = ui.spot(r, label, 15.0, act);
+    if let Some(a) = alt {
+        s.alt = a;
+    }
     if let Some(v) = on {
         s.role = Role::Toggle(v);
     }
@@ -245,24 +248,39 @@ fn main(ui: &mut Ui, mut a: Rect) {
 fn shortcuts(ui: &mut Ui, mut a: Rect) {
     let (st, c) = (ui.st, ui.c);
     let focus = st.timer.as_ref().is_some_and(|t| t.focus);
-    let tiles: [(char, &str, Option<bool>, Act); 8] = [
-        (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true))),
-        (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }),
-        (g::BRUSH, if c.dark { tr("Dark") } else { tr("Light") }, Some(c.dark), {
-            let dark = c.dark;
-            Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))
-        }),
-        (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into())),
-        (g::PICKER, tr("Colour picker"), None, Act::ColorPicker),
-        (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into())),
-        (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into())),
-        (g::ACCESS, tr("Accessibility"), None, Act::Url("ms-settings:easeofaccess".into())),
+    let tiles = [
+        (g::BELL, tr("Quiet"), Some(st.cfg.alerts.do_not_disturb), Act::Set(Rc::new(|c| c.alerts.do_not_disturb ^= true)), None),
+        (g::FOCUS, tr("Focus"), Some(focus), if focus { Act::TimerStop } else { Act::Focus }, None),
+        (
+            g::BRUSH,
+            if c.dark { tr("Dark") } else { tr("Light") },
+            Some(c.dark),
+            {
+                let dark = c.dark;
+                Act::Set(Rc::new(move |c| c.look.theme = if dark { smooth_core::config::Theme::Light } else { smooth_core::config::Theme::Dark }))
+            },
+            None,
+        ),
+        (g::PICTURE, tr("Screenshot"), None, Act::Url("ms-screenclip:".into()), None),
+        (g::PICKER, tr("Colour picker"), None, Act::ColorPicker, None),
+        (g::NIGHT, tr("Night light"), None, Act::Url("ms-settings:nightlight".into()), None),
+        (g::CAST, tr("Cast"), None, Act::Url("ms-settings-connectabledevices:devicediscovery".into()), None),
+        (
+            g::HOTSPOT,
+            tr("Hotspot"),
+            st.net.hotspot,
+            match st.net.hotspot {
+                Some(on) => Act::Hotspot(!on),
+                None => Act::Url("ms-settings:network-mobilehotspot".into()),
+            },
+            Some(Act::Url("ms-settings:network-mobilehotspot".into())),
+        ),
     ];
     let mut it = tiles.into_iter();
     for _ in 0..2 {
         for r in a.cut_top(66.0).columns(4, 8.0) {
-            if let Some((gl, l, on, act)) = it.next() {
-                small(ui, r, gl, l, on, act);
+            if let Some((gl, l, on, act, alt)) = it.next() {
+                small(ui, r, gl, l, on, act, alt);
             }
         }
         a.cut_top(8.0);

@@ -195,6 +195,7 @@ pub enum Act {
     Session(Session),
     Wifi(bool),
     Bluetooth(bool),
+    Hotspot(bool),
     Connect(String, bool),
     Disconnect,
     Output(String),

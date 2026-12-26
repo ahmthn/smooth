@@ -267,6 +267,11 @@ impl App {
                 let _ = self.to.net.send(net::Cmd::BluetoothPower(on));
                 self.dirty |= topic::NET;
             }
+            Act::Hotspot(on) => {
+                self.st.net.hotspot = Some(on);
+                let _ = self.to.net.send(net::Cmd::HotspotPower(on));
+                self.dirty |= topic::NET;
+            }
             Act::Connect(ssid, ask) => {
                 if ask {
                     self.st.drafts.insert(Field::WifiPassword, TextBox::default());

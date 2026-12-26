@@ -348,7 +348,14 @@ impl App {
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
         }
-        let Some((slot, place)) = hit else { return };
+        let Some((slot, place)) = hit else {
+            if button == Button::Left && self.screens[n].in_desktop_corner(&self.st, x, y) {
+                self.close(false);
+                wins::toggle_desktop();
+                self.after(Tick::Windows, 200);
+            }
+            return;
+        };
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {

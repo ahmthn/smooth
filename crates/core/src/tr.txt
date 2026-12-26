@@ -502,3 +502,4 @@ Needs “Remember what I copy”, under Privacy = Gizlilik altındaki “Kopyala
 Screenshots = Ekran görüntüleri
 They wait in the pill for a moment, to be dragged where you need them = İstediğin yere sürüklemen için kısa süre hapta bekler
 Reads your quota from Antigravity CLI = Kotanı Antigravity CLI üzerinden okur
+Hotspot = Ağ paylaşımı
