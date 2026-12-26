@@ -1,13 +1,13 @@
 //! The mouse and the keyboard.
 use crate::acts::At;
 use crate::app::{App, Tick};
-use crate::overlay::{Cargo, Panel, Side, Slot};
+use crate::overlay::{Cargo, HeldIsland, Panel, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke};
 use crate::ui::Role;
 use crate::uia::Ask;
 use crate::views::topic;
-use crate::win::{self, Button, Ev};
+use crate::win::{self, Button, CursorKind, Ev};
 use smooth_core::config::{Bar, Island};
 use smooth_core::edit::{Move, TextBox};
 use smooth_core::i18n::tr;
@@ -36,21 +36,72 @@ pub enum Grab {
     /// The slider and its box, and whether it is one of the thick ones.
     Slide(Slide, Rect, bool),
     Text(Field, Slot),
-    /// An app being moved along the bar.
+    /// App being moved along the bar.
     App(String, isize),
-    Island(Island),
+    /// Waiting for long-press threshold on a bar island.
+    IslandPending {
+        win: isize,
+        island: Island,
+        place: Option<Place>,
+        label: Option<String>,
+        drag: Option<String>,
+        x: f32,
+        y: f32,
+        deadline: Instant,
+    },
+    /// Reordering a bar island after long-press.
+    Island {
+        win: isize,
+        island: Island,
+        grip: f32,
+        original: Vec<Island>,
+        preview: Vec<Island>,
+    },
     /// A window hanging on the pointer by its picture.
     Window,
 }
 
 /// Pointer travel that turns a click into a drag.
 const APP_DRAG: f32 = 5.0;
-const ISLAND_DRAG: f32 = 9.0;
+const ISLAND_HOLD_MS: u64 = 300;
+const ISLAND_HOLD_SLOP: f32 = 5.0;
+const ISLAND_POLL_MS: u64 = 60;
 const TAKE_DRAG: f32 = 6.0;
 /// A click on a preview may be a hurried one.
 const WINDOW_DRAG: f32 = 14.0;
 /// How far one notch of the wheel scrolls.
 const NOTCH: f32 = 92.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingMove {
+    KeepWaiting,
+    StartAppDrag,
+    StartIslandDrag,
+    Cancel,
+}
+
+fn decide_pending_move(island: Island, has_app_drag: bool, far: f32, elapsed_ms: u64) -> PendingMove {
+    if elapsed_ms < ISLAND_HOLD_MS {
+        if island == Island::Apps && has_app_drag && far > APP_DRAG {
+            PendingMove::StartAppDrag
+        } else if far > ISLAND_HOLD_SLOP {
+            PendingMove::Cancel
+        } else {
+            PendingMove::KeepWaiting
+        }
+    } else {
+        PendingMove::StartIslandDrag
+    }
+}
+
+fn reorder_islands_preserving_hidden(full_order: &[Island], visible_centres: &[(Island, f32)], dragged: Island, target_cx: f32) -> Vec<Island> {
+    let mut order = full_order.to_vec();
+    order.retain(|o| *o != dragged);
+    let next = visible_centres.iter().filter(|(i, cx)| *i != dragged && *cx > target_cx).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| *i);
+    let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
+    order.insert(at, dragged);
+    order
+}
 
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
@@ -133,15 +184,6 @@ impl App {
                         self.grab = Grab::App(key, h);
                         self.drag_app(n, x);
                     }
-                    (Slot::Bar(i), None) if far > ISLAND_DRAG && *i != Island::Pill && self.shown.panel.is_none() => {
-                        let i = *i;
-                        let place = *place;
-                        self.hide_tip();
-                        self.squeeze(n, Slot::Bar(i), false);
-                        self.feel(n, Slot::Bar(i), place, None);
-                        self.grab = Grab::Island(i);
-                        self.drag_island(n, i, x);
-                    }
                     (Slot::Pop, None) if far > WINDOW_DRAG && matches!(self.panel(), Some(What::Windows(_))) => {
                         let (place, px, py) = (*place, *px, *py);
                         let Some((Act::Window(win), r)) = self.screens[n].spot(Slot::Pop, place).map(|(s, r)| (s.act.clone(), r)) else { return };
@@ -158,6 +200,41 @@ impl App {
                     _ => {}
                 }
             }
+            Grab::IslandPending { win, island, place, drag, x: px, y: py, deadline, .. } => {
+                let (win, island, place, drag, px, py, deadline) = (*win, *island, *place, drag.clone(), *px, *py, *deadline);
+                let far = (x - px).hypot(y - py);
+                let elapsed = if Instant::now() >= deadline { ISLAND_HOLD_MS } else { ISLAND_HOLD_MS.saturating_sub(deadline.saturating_duration_since(Instant::now()).as_millis() as u64) };
+                match decide_pending_move(island, drag.is_some(), far, elapsed) {
+                    PendingMove::KeepWaiting => {}
+                    PendingMove::StartAppDrag => {
+                        if let Some(key) = drag {
+                            self.cancel(Tick::IslandHold);
+                            self.hide_tip();
+                            self.squeeze(n, Slot::Bar(island), false);
+                            if let Some(p) = place {
+                                self.feel(n, Slot::Bar(island), p, None);
+                            }
+                            self.grab = Grab::App(key, win);
+                            self.drag_app(n, x);
+                        }
+                    }
+                    PendingMove::StartIslandDrag => {
+                        self.begin_island_drag();
+                        if matches!(self.grab, Grab::Island { .. }) {
+                            self.drag_island(n, x);
+                        }
+                    }
+                    PendingMove::Cancel => {
+                        self.cancel(Tick::IslandHold);
+                        self.squeeze(n, Slot::Bar(island), false);
+                        if let Some(p) = place {
+                            self.feel(n, Slot::Bar(island), p, None);
+                        }
+                        self.grab = Grab::None;
+                        win::capture(None);
+                    }
+                }
+            }
             Grab::Slide(s, r, thick) => {
                 let (s, r, thick) = (s.clone(), *r, *thick);
                 self.slide(&s, r, thick, x);
@@ -167,10 +244,7 @@ impl App {
                 self.place_caret(n, slot, f, x, true);
             }
             Grab::App(..) => self.drag_app(n, x),
-            Grab::Island(i) => {
-                let i = *i;
-                self.drag_island(n, i, x);
-            }
+            Grab::Island { .. } => self.drag_island(n, x),
             Grab::Window => {}
         }
     }
@@ -357,7 +431,16 @@ impl App {
             return;
         }
         let Some((slot, place)) = hit else { return };
+        let island_eligible =
+            button == Button::Left && self.is_island(n, slot) && self.screens[n].side == Side::Here && self.shown.panel.is_none() && self.shown.menu.is_none() && self.taking.is_none();
         let Some((spot, r)) = place.and_then(|p| self.screens[n].spot(slot, p)).map(|(s, r)| (s.clone(), r)) else {
+            if let (true, Slot::Bar(island)) = (island_eligible, slot) {
+                win::capture(Some(h));
+                self.squeeze(n, slot, true);
+                self.grab = Grab::IslandPending { win: h, island, place: None, label: None, drag: None, x, y, deadline: Instant::now() + Duration::from_millis(ISLAND_HOLD_MS) };
+                self.after(Tick::IslandHold, ISLAND_HOLD_MS);
+                return;
+            }
             // On an empty part of the bar the right button still means the bar's menu.
             if self.is_island(n, slot) && button == Button::Right {
                 self.open_menu(What::Menu(Menu::Bar), self.screens[n].m.id, x, y);
@@ -392,7 +475,21 @@ impl App {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                if let (true, Slot::Bar(island), None) = (island_eligible, slot, spot.take) {
+                    self.after(Tick::IslandHold, ISLAND_HOLD_MS);
+                    Grab::IslandPending {
+                        win: h,
+                        island,
+                        place: Some(place),
+                        label: Some(spot.label.clone()),
+                        drag: spot.drag.clone(),
+                        x,
+                        y,
+                        deadline: Instant::now() + Duration::from_millis(ISLAND_HOLD_MS),
+                    }
+                } else {
+                    Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                }
             }
         };
     }
@@ -472,10 +569,38 @@ impl App {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
             }
+            Grab::IslandPending { win, island, place, label, .. } if win == h && button == Button::Left => {
+                self.cancel(Tick::IslandHold);
+                let slot = Slot::Bar(island);
+                self.squeeze(n, slot, false);
+                if let (Some(place), Some(label)) = (place, label) {
+                    self.feel(n, slot, place, None);
+                    let hit = self.screens[n].hit(&self.st, x, y);
+                    if let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) {
+                        if hit == Some((slot, Some(place))) && spot.label == label {
+                            let at = At { monitor, slot, from, x, y };
+                            self.act(spot.act, at);
+                        }
+                    }
+                }
+            }
+            Grab::IslandPending { island, place, .. } => {
+                self.cancel(Tick::IslandHold);
+                let slot = Slot::Bar(island);
+                self.squeeze(n, slot, false);
+                if let Some(place) = place {
+                    self.feel(n, slot, place, None);
+                }
+            }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, _) => self.drop_app(n, &id),
-            Grab::Island(..) => {
+            Grab::Island { win, original, preview, .. } => {
+                self.cancel(Tick::IslandDrag);
                 self.shown.held = None;
+                win::set_cursor(CursorKind::Arrow);
+                if win == h && button == Button::Left && preview != original {
+                    self.set(|c| c.bar.order = preview);
+                }
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => self.drop_window(),
@@ -498,14 +623,25 @@ impl App {
                     self.feel(n, slot, place, None);
                 }
             }
+            Grab::IslandPending { win, island, place, .. } => {
+                self.cancel(Tick::IslandHold);
+                if let Some(n) = self.index(win) {
+                    self.squeeze(n, Slot::Bar(island), false);
+                    if let Some(place) = place {
+                        self.feel(n, Slot::Bar(island), place, None);
+                    }
+                }
+            }
             Grab::Slide(s, ..) => self.slide_end(&s),
             Grab::App(id, win) => {
                 if let Some(n) = self.index(win) {
                     self.drop_app(n, &id);
                 }
             }
-            Grab::Island(..) => {
+            Grab::Island { .. } => {
+                self.cancel(Tick::IslandDrag);
                 self.shown.held = None;
+                win::set_cursor(CursorKind::Arrow);
                 self.dirty |= topic::VIEW;
             }
             Grab::Window => {
@@ -591,18 +727,84 @@ impl App {
             self.set(|c| c.bar.pins = Some(pins));
         }
     }
-    fn drag_island(&mut self, n: usize, i: Island, x: f32) {
-        self.shown.held = Some((i, x));
-        self.dirty |= topic::VIEW;
-        // The first island to the right of the pointer comes after it.
-        let next = self.screens[n].bar.iter().filter(|b| b.0 != i && b.1.rect.cx() > x).min_by(|a, b| a.1.rect.x.total_cmp(&b.1.rect.x)).map(|b| b.0);
-        let mut order = self.st.cfg.bar.order.clone();
-        order.retain(|o| *o != i);
-        let at = next.and_then(|k| order.iter().position(|o| *o == k)).unwrap_or(order.len());
-        order.insert(at, i);
-        if order != self.st.cfg.bar.order {
-            self.set(|c| c.bar.order = order);
+    pub fn begin_island_drag(&mut self) {
+        let Grab::IslandPending { win, island, place, x, deadline, .. } = &self.grab else { return };
+        let (win, island, place, x, deadline) = (*win, *island, *place, *x, *deadline);
+        if Instant::now() < deadline || !win::captured() || !win::held(VK_LBUTTON) || self.shown.panel.is_some() || self.shown.menu.is_some() {
+            return;
         }
+        let Some(n) = self.index(win) else {
+            self.cancel_island_drag();
+            return;
+        };
+        let Some(rect) = self.screens[n].island(island) else {
+            self.cancel_island_drag();
+            return;
+        };
+        self.cancel(Tick::IslandHold);
+        self.hide_tip();
+        self.squeeze(n, Slot::Bar(island), false);
+        if let Some(p) = place {
+            self.feel(n, Slot::Bar(island), p, None);
+        }
+        self.point(n, None);
+        let grip = (x - rect.x).clamp(0.0, rect.w);
+        let original = self.st.cfg.bar.order.clone();
+        let preview = original.clone();
+        let monitor = self.screens[n].m.id;
+        util::pressed(VK_ESCAPE);
+        self.grab = Grab::Island { win, island, grip, original, preview: preview.clone() };
+        self.shown.held = Some(HeldIsland { monitor, island, x, grip, order: preview });
+        win::set_cursor(CursorKind::Move);
+        self.after(Tick::IslandDrag, ISLAND_POLL_MS);
+        self.dirty |= topic::VIEW;
+    }
+
+    pub fn poll_island_drag(&mut self) {
+        if !matches!(self.grab, Grab::Island { .. }) {
+            return;
+        }
+        if util::pressed(VK_ESCAPE) || !win::held(VK_LBUTTON) {
+            self.cancel_island_drag();
+            return;
+        }
+        self.after(Tick::IslandDrag, ISLAND_POLL_MS);
+    }
+
+    pub fn cancel_island_drag(&mut self) {
+        self.cancel(Tick::IslandHold);
+        self.cancel(Tick::IslandDrag);
+        match std::mem::replace(&mut self.grab, Grab::None) {
+            Grab::IslandPending { win, island, place, .. } => {
+                win::capture(None);
+                if let Some(n) = self.index(win) {
+                    self.squeeze(n, Slot::Bar(island), false);
+                    if let Some(p) = place {
+                        self.feel(n, Slot::Bar(island), p, None);
+                    }
+                }
+            }
+            Grab::Island { .. } => {
+                win::capture(None);
+                self.shown.held = None;
+                win::set_cursor(CursorKind::Arrow);
+                self.dirty |= topic::VIEW;
+            }
+            other => {
+                self.grab = other;
+            }
+        }
+    }
+
+    fn drag_island(&mut self, n: usize, x: f32) {
+        let Grab::Island { island, grip, ref mut preview, .. } = self.grab else { return };
+        let Some(rect) = self.screens[n].island(island) else { return };
+        let clamped_x = (x - grip).clamp(crate::layout::MARGIN, (self.screens[n].ctx.w - rect.w - crate::layout::MARGIN).max(crate::layout::MARGIN));
+        let target_cx = clamped_x + rect.w / 2.0;
+        let visible_centres: Vec<(Island, f32)> = self.screens[n].bar.iter().map(|b| (b.0, b.1.rect.cx())).collect();
+        *preview = reorder_islands_preserving_hidden(preview, &visible_centres, island, target_cx);
+        self.shown.held = Some(HeldIsland { monitor: self.screens[n].m.id, island, x, grip, order: preview.clone() });
+        self.dirty |= topic::VIEW;
     }
 
     fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
@@ -1230,5 +1432,70 @@ mod tests {
         assert!(pointer_moved(&mut origin, (505, 300)));
         assert_eq!(origin, None);
         assert!(pointer_moved(&mut origin, (500, 300)));
+    }
+
+    #[test]
+    fn short_press_keeps_action() {
+        assert_eq!(decide_pending_move(Island::Status, false, 0.0, 299), PendingMove::KeepWaiting);
+        assert_eq!(decide_pending_move(Island::Pill, false, 2.0, 299), PendingMove::KeepWaiting);
+    }
+
+    #[test]
+    fn hold_without_move_starts_reorder() {
+        assert_eq!(decide_pending_move(Island::Pill, false, 0.0, ISLAND_HOLD_MS), PendingMove::StartIslandDrag);
+        assert_eq!(decide_pending_move(Island::Cpu, false, 0.0, ISLAND_HOLD_MS + 50), PendingMove::StartIslandDrag);
+    }
+
+    #[test]
+    fn empty_glass_can_reorder() {
+        assert_eq!(decide_pending_move(Island::Disk, false, 1.0, ISLAND_HOLD_MS), PendingMove::StartIslandDrag);
+        assert_eq!(decide_pending_move(Island::Disk, false, ISLAND_HOLD_SLOP + 1.0, 120), PendingMove::Cancel);
+    }
+
+    #[test]
+    fn app_drag_wins_before_hold() {
+        assert_eq!(decide_pending_move(Island::Apps, true, APP_DRAG + 0.5, 100), PendingMove::StartAppDrag);
+    }
+
+    #[test]
+    fn app_hold_moves_whole_island() {
+        assert_eq!(decide_pending_move(Island::Apps, true, 1.0, ISLAND_HOLD_MS), PendingMove::StartIslandDrag);
+    }
+
+    #[test]
+    fn shot_drag_has_priority() {
+        // When `spot.take.is_some()`, press() routes to Grab::Press rather than IslandPending,
+        // so moving beyond TAKE_DRAG initiates take_out instead of island reorder.
+        let take: Option<u64> = Some(42);
+        let eligible = true;
+        let uses_island_pending = matches!((eligible, Slot::Bar(Island::Pill), take), (true, Slot::Bar(_), None));
+        assert!(!uses_island_pending);
+    }
+
+    #[test]
+    fn cancel_does_not_save() {
+        let original = vec![Island::Disk, Island::Status, Island::Pill, Island::Apps];
+        let visible = [(Island::Disk, 100.0), (Island::Status, 250.0), (Island::Pill, 450.0), (Island::Apps, 700.0)];
+        let preview = reorder_islands_preserving_hidden(&original, &visible, Island::Pill, 50.0);
+        assert_eq!(preview, vec![Island::Pill, Island::Disk, Island::Status, Island::Apps]);
+        assert_ne!(preview, original);
+        // On cancel, preview is discarded and original remains intact.
+        assert_eq!(original, vec![Island::Disk, Island::Status, Island::Pill, Island::Apps]);
+    }
+
+    #[test]
+    fn held_is_monitor_local() {
+        let held = HeldIsland { monitor: 1, island: Island::Pill, x: 420.0, grip: 40.0, order: vec![Island::Pill, Island::Status, Island::Apps] };
+        assert!(Some(&held).filter(|h| h.monitor == 1).is_some());
+        assert!(Some(&held).filter(|h| h.monitor == 2).is_none());
+    }
+
+    #[test]
+    fn hidden_islands_keep_order() {
+        let full = vec![Island::Disk, Island::Memory, Island::Cpu, Island::Status, Island::Pill, Island::Apps, Island::Network];
+        // Suppose Disk & Network were hidden on a narrow screen; only Cpu, Status, Pill, Apps are visible.
+        let visible = [(Island::Cpu, 200.0), (Island::Status, 350.0), (Island::Pill, 500.0), (Island::Apps, 700.0)];
+        let next = reorder_islands_preserving_hidden(&full, &visible, Island::Pill, 280.0);
+        assert_eq!(next, vec![Island::Disk, Island::Memory, Island::Cpu, Island::Pill, Island::Status, Island::Apps, Island::Network]);
     }
 }

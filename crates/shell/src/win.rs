@@ -61,9 +61,16 @@ pub enum Call {
     Quit = 2,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Arrow,
+    Text,
+    Move,
+}
+
 thread_local! {
     static QUEUE: RefCell<VecDeque<Ev>> = const { RefCell::new(VecDeque::new()) };
-    static TEXT_CURSOR: Cell<bool> = const { Cell::new(false) };
+    static CURSOR: Cell<CursorKind> = const { Cell::new(CursorKind::Arrow) };
     static HIGH: Cell<u16> = const { Cell::new(0) };
     static CALLED: Cell<bool> = const { Cell::new(false) };
     static WATCHED: Cell<isize> = const { Cell::new(0) };
@@ -98,15 +105,28 @@ pub fn next() -> Option<Ev> {
     }
     e
 }
-/// The pointer over text: a text cursor.
-pub fn text_cursor(on: bool) {
-    if TEXT_CURSOR.replace(on) != on {
+fn cursor_resource(kind: CursorKind) -> PCWSTR {
+    match kind {
+        CursorKind::Arrow => IDC_ARROW,
+        CursorKind::Text => IDC_IBEAM,
+        CursorKind::Move => IDC_SIZEALL,
+    }
+}
+pub fn set_cursor(kind: CursorKind) {
+    if CURSOR.replace(kind) != kind {
         unsafe {
-            if let Ok(c) = LoadCursorW(None, if on { IDC_IBEAM } else { IDC_ARROW }) {
+            if let Ok(c) = LoadCursorW(None, cursor_resource(kind)) {
                 SetCursor(Some(c));
             }
         }
     }
+}
+/// The pointer over text: a text cursor.
+pub fn text_cursor(on: bool) {
+    if CURSOR.get() == CursorKind::Move {
+        return;
+    }
+    set_cursor(if on { CursorKind::Text } else { CursorKind::Arrow });
 }
 
 fn call_message() -> u32 {
@@ -147,7 +167,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 push(Ev::Wheel(me, (w.0 >> 16) as i16 as i32, p.x, p.y));
             }
             WM_SETCURSOR => {
-                if let Ok(c) = LoadCursorW(None, if TEXT_CURSOR.get() { IDC_IBEAM } else { IDC_ARROW }) {
+                if let Ok(c) = LoadCursorW(None, cursor_resource(CURSOR.get())) {
                     SetCursor(Some(c));
                 }
                 return LRESULT(1);

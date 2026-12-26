@@ -61,6 +61,10 @@ pub enum Tick {
     Reveal,
     /// Is the window on the pointer still wanted there?
     Haul,
+    /// Long-press threshold for starting bar island reorder.
+    IslandHold,
+    /// Escape polling while reordering a bar island.
+    IslandDrag,
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
@@ -576,6 +580,8 @@ impl App {
                 }
             }
             Tick::Haul => self.haul(),
+            Tick::IslandHold => self.begin_island_drag(),
+            Tick::IslandDrag => self.poll_island_drag(),
             Tick::Look => {
                 self.look_around();
                 self.after(Tick::Look, 2000);
@@ -1178,6 +1184,7 @@ impl App {
         let _ = self.to.light.send(power::Cmd::Refresh);
     }
     pub fn start_over(&mut self) {
+        self.cancel_island_drag();
         (self.shown, self.hover, self.pointer, self.focus, self.switch_cursor) = (Shown::default(), None, None, None, None);
         self.grab = crate::input::Grab::None;
         self.gfx.recover();
@@ -1537,6 +1544,7 @@ impl App {
 
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
+        self.cancel_island_drag();
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
@@ -1599,6 +1607,7 @@ impl App {
     }
     /// Open by pointing: no keyboard, and it leaves with the pointer.
     pub fn open_soft(&mut self, what: What, monitor: isize, from: Rect) {
+        self.cancel_island_drag();
         self.shown.panel = Some(Panel { what, monitor, from });
         self.shown.tip = None;
         self.soft = true;
@@ -1704,6 +1713,7 @@ impl App {
         }
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
+        self.cancel_island_drag();
         self.clear_tray_menu();
         self.shown.tip = None;
         self.cancel(Tick::Tip);
