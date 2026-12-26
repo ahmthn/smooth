@@ -17,6 +17,12 @@ pub enum Clip {
     Png(Vec<u8>),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadClip {
+    pub clip: Clip,
+    pub shot_id: Option<u64>,
+}
+
 struct Open;
 impl Open {
     fn new(owner: isize) -> Option<Open> {
@@ -89,6 +95,11 @@ pub fn read(owner: isize) -> Option<Clip> {
 /// Several notifications may refer to the same clipboard contents. Check while
 /// open, before copying or decoding a potentially large bitmap. Zero is unknown.
 pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {
+    read_changed_meta(owner, last).map(|r| r.clip)
+}
+
+/// Read both formats under the same clipboard lock and sequence number.
+pub fn read_changed_meta(owner: isize, last: &mut u32) -> Option<ReadClip> {
     unsafe {
         let _open = Open::new(owner)?;
         let sequence = GetClipboardSequenceNumber();
@@ -101,7 +112,28 @@ pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {
     }
 }
 
-fn read_open() -> Option<Clip> {
+fn read_open() -> Option<ReadClip> {
+    // Privacy exclusions apply to the whole item, including its capture ID.
+    let clip = read_content()?;
+    let shot_id = capture_marker();
+    Some(ReadClip { clip, shot_id })
+}
+
+fn capture_marker() -> Option<u64> {
+    unsafe {
+        let format = RegisterClipboardFormatW(w!("Smooth.Capture.v1"));
+        if format == 0 || IsClipboardFormatAvailable(format).is_err() {
+            return None;
+        }
+        let handle = HGLOBAL(GetClipboardData(format).ok()?.0);
+        if GlobalSize(handle) != size_of::<u64>() {
+            return None;
+        }
+        Some(u64::from_le_bytes(copy(handle)?.try_into().ok()?))
+    }
+}
+
+fn read_content() -> Option<Clip> {
     unsafe {
         let has = |f: u32| IsClipboardFormatAvailable(f).is_ok();
         for name in [w!("ExcludeClipboardContentFromMonitorProcessing"), w!("Clipboard Viewer Ignore")] {
@@ -126,7 +158,7 @@ fn read_open() -> Option<Clip> {
             return Some(Clip::Png(b));
         }
         if has(CF_DIB.0 as u32) {
-            return dib(&bytes(CF_DIB.0 as u32)?).map(Clip::Image);
+            return decode_dib(&bytes(CF_DIB.0 as u32)?).map(Clip::Image);
         }
         None
     }
@@ -145,26 +177,21 @@ pub fn dropped(d: HDROP) -> Vec<String> {
     }
 }
 
-/// A device-independent bitmap. GDI converts every variant for us.
-fn dib(b: &[u8]) -> Option<Pixels> {
+/// Packed clipboard DIBs, including the masks embedded in V4 and V5 headers.
+pub(crate) fn decode_dib(b: &[u8]) -> Option<Pixels> {
     unsafe {
         if b.len() < size_of::<BITMAPINFOHEADER>() {
             return None;
         }
         let h = std::ptr::read_unaligned(b.as_ptr() as *const BITMAPINFOHEADER);
         let (w, rows) = (h.biWidth, h.biHeight.unsigned_abs());
-        if h.biSize < 40 || w <= 0 || rows == 0 || w > 20_000 || rows > 20_000 || !matches!(h.biBitCount, 8 | 16 | 24 | 32) {
+        if !matches!(h.biSize, 40 | 52 | 56 | 108 | 124) || h.biPlanes != 1 || w <= 0 || rows == 0 || w > 20_000 || rows > 20_000 || !matches!(h.biBitCount, 8 | 16 | 24 | 32) {
             return None;
         }
-        let colors = if h.biBitCount <= 8 {
-            if h.biClrUsed > 0 {
-                h.biClrUsed.min(256)
-            } else {
-                1 << h.biBitCount
-            }
-        } else {
-            h.biClrUsed.min(256)
-        };
+        if !matches!(BI_COMPRESSION(h.biCompression), BI_RGB | BI_BITFIELDS) || h.biClrUsed > 256 {
+            return None;
+        }
+        let colors = if h.biBitCount == 8 && h.biClrUsed == 0 { 256 } else { h.biClrUsed };
         let masks = if h.biCompression == BI_BITFIELDS.0 && h.biSize == 40 { 12 } else { 0 };
         let start = h.biSize as usize + masks + colors as usize * 4;
         let stride = (w as usize * h.biBitCount as usize).div_ceil(32) * 4;
@@ -172,10 +199,12 @@ fn dib(b: &[u8]) -> Option<Pixels> {
             return None;
         }
         let dc = GetDC(None);
-        let bmp = CreateDIBitmap(dc, Some(&h), CBM_INIT as u32, Some(b.as_ptr().add(start) as _), Some(b.as_ptr() as *const BITMAPINFO), DIB_RGB_COLORS);
+        // V4/V5 headers contain masks beyond the first 40 bytes. Pass the full header.
+        let bmp = CreateDIBitmap(dc, Some(b.as_ptr().cast()), CBM_INIT as u32, Some(b.as_ptr().add(start).cast()), Some(b.as_ptr().cast()), DIB_RGB_COLORS);
         ReleaseDC(None, dc);
-        let mut p = crate::image::from_hbitmap(bmp)?;
+        let pixels = crate::image::from_hbitmap(bmp);
         let _ = DeleteObject(bmp.into());
+        let mut p = pixels?;
         p.bgra.as_chunks_mut::<4>().0.iter_mut().for_each(|q| q[3] = 255);
         Some(p)
     }
@@ -238,7 +267,7 @@ mod tests {
         // Clear, half red (premultiplied), solid blue, above a row of black.
         let top = [[0, 0, 0, 0], [0, 0, 128, 128], [255, 0, 0, 255]];
         let p = Pixels { w: 3, h: 2, bgra: top.into_iter().chain([[0, 0, 0, 255]; 3]).flatten().collect() };
-        let back = dib(&as_dib(&p)).unwrap();
+        let back = decode_dib(&as_dib(&p)).unwrap();
         let want = [[255, 255, 255, 255], [127, 127, 255, 255], [255, 0, 0, 255]];
         assert_eq!((back.w, back.h), (3, 2));
         assert_eq!(back.bgra, want.into_iter().chain([[0, 0, 0, 255]; 3]).flatten().collect::<Vec<u8>>());

@@ -31,9 +31,6 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("JSON ayrıştırma hatası: {0}")]
     Json(#[from] serde_json::Error),
-    #[cfg(feature = "pins-sqlite")]
-    #[error("SQLite hatası: {0}")]
-    Sqlite(#[from] rusqlite::Error),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

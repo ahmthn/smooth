@@ -5,12 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 
-[features]
-pins-sqlite = ["dep:rusqlite", "dep:sha2"]
-
 [dependencies]
-rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = { workspace = true, optional = true }
 thiserror.workspace = true

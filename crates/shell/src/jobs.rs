@@ -143,6 +143,8 @@ pub struct Copied {
     pub picture: Option<Picture>,
     /// A small version of a screenshot, to show at once.
     pub small: Option<Pixels>,
+    /// Cross-process unique capture ID when tagged by Smooth's integrated capture tool.
+    pub shot_id: Option<u64>,
 }
 
 /// Reads what was copied, when told that something was. Programs may take their time to hand it over,
@@ -161,12 +163,15 @@ pub fn clips(link: &Link) -> Sender<()> {
             }
             // Asked first: the program may be gone once its picture has been read.
             let from = os::clipboard::owner_program().unwrap_or_default();
-            let plain = |kind| Some(Copied { kind, picture: None, small: None });
-            let c = os::clipboard::read_changed(0, &mut sequence).and_then(|c| match c {
-                os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
-                os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
-                os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from),
-                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), &from),
+            let plain = |kind| Some(Copied { kind, picture: None, small: None, shot_id: None });
+            let c = os::clipboard::read_changed_meta(0, &mut sequence).and_then(|rc| {
+                let shot_id = rc.shot_id;
+                match rc.clip {
+                    os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
+                    os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
+                    os::clipboard::Clip::Image(p) => keep_picture(&p, None, &from, shot_id),
+                    os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), &from, shot_id),
+                }
             });
             if let Some(c) = c {
                 link.send(Msg::Copied(c));
@@ -177,10 +182,8 @@ pub fn clips(link: &Link) -> Sender<()> {
 }
 /// The longer side of a picture that is looked at closely.
 pub const BIG: u32 = 720;
-/// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
-/// folder of its own.
-fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
-    let shot = is_shot(from, os::keys::since_snip());
+/// Saves an image into Smooth's stash directory with content-hash deduplication.
+pub fn store_stash_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<(String, Picture)> {
     let dir = data_dir().join("stash");
     // The same picture gets the same name, so copying it twice keeps it once.
     let sum = p.bgra.as_chunks::<8>().0.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95));
@@ -201,11 +204,20 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str) -> Option<Copied> {
             path
         }
     };
+    let pic = Picture { w: p.w, h: p.h, bytes: path.metadata().map_or(0, |m| m.len()), shot };
+    Some((path.to_string_lossy().into_owned(), pic))
+}
+/// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
+/// folder of its own.
+fn keep_picture(p: &Pixels, png: Option<&[u8]>, from: &str, shot_id: Option<u64>) -> Option<Copied> {
+    let shot = shot_id.is_some() || is_shot(from, os::keys::since_snip());
+    let (path, pic) = store_stash_picture(p, png, shot)?;
     let k = (BIG as f32 / p.w.max(p.h) as f32).min(1.0);
     Some(Copied {
-        picture: Some(Picture { w: p.w, h: p.h, bytes: path.metadata().map_or(0, |m| m.len()), shot }),
+        picture: Some(pic),
         small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
-        kind: StashKind::Image(path.to_string_lossy().into_owned()),
+        kind: StashKind::Image(path),
+        shot_id,
     })
 }
 

@@ -11,16 +11,20 @@ extern "system" {
     fn sqlite3_bind_int64(st: *mut c_void, i: c_int, v: i64) -> c_int;
     fn sqlite3_step(st: *mut c_void) -> c_int;
     fn sqlite3_column_count(st: *mut c_void) -> c_int;
+    fn sqlite3_column_type(st: *mut c_void, i: c_int) -> c_int;
     fn sqlite3_column_blob(st: *mut c_void, i: c_int) -> *const c_void;
     fn sqlite3_column_bytes(st: *mut c_void, i: c_int) -> c_int;
     fn sqlite3_finalize(st: *mut c_void) -> c_int;
 }
 const READONLY: c_int = 1;
+const SQLITE_NULL: c_int = 5;
 const ROW: c_int = 100;
 const DONE: c_int = 101;
 
 /// Open only as long as it is needed: a program may want to replace its file.
 pub struct Db(*mut c_void);
+
+pub type RawRow = Vec<Option<Vec<u8>>>;
 
 impl Db {
     pub fn open(path: &Path) -> Option<Db> {
@@ -33,17 +37,38 @@ impl Db {
     /// Every value as text, nothing as an empty one. `arg` stands for `?1`. `None` when the
     /// question makes no sense there, for example after an update of that program.
     pub fn rows(&self, sql: &CStr, arg: i64) -> Option<Vec<Vec<String>>> {
+        self.query(sql, arg, |st, i| unsafe { text(st, i) })
+    }
+    /// Copy each value before stepping the statement. A zero-length BLOB can
+    /// have a null data pointer, so only the SQLite type identifies SQL NULL.
+    pub fn raw_rows(&self, sql: &CStr, arg: i64) -> Option<Vec<RawRow>> {
+        self.query(sql, arg, |st, i| unsafe {
+            if sqlite3_column_type(st, i) == SQLITE_NULL {
+                return None;
+            }
+            let data = sqlite3_column_blob(st, i).cast::<u8>();
+            let len = sqlite3_column_bytes(st, i);
+            if len == 0 {
+                return Some(Vec::new());
+            }
+            if data.is_null() || len < 0 {
+                return None;
+            }
+            Some(std::slice::from_raw_parts(data, len as usize).to_vec())
+        })
+    }
+    fn query<T>(&self, sql: &CStr, arg: i64, read: impl Fn(*mut c_void, c_int) -> T) -> Option<Vec<Vec<T>>> {
         let mut st = null_mut();
         let mut out = vec![];
         unsafe {
-            if sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut st, null_mut()) != 0 {
+            if sqlite3_prepare_v2(self.0, sql.as_ptr(), -1, &mut st, null_mut()) != 0 || st.is_null() {
                 return None;
             }
             // Refused when there is no `?1`, which is fine.
             sqlite3_bind_int64(st, 1, arg);
             let end = loop {
                 match sqlite3_step(st) {
-                    ROW => out.push((0..sqlite3_column_count(st)).map(|i| text(st, i)).collect()),
+                    ROW => out.push((0..sqlite3_column_count(st)).map(|i| read(st, i)).collect()),
                     end => break end,
                 }
             };
@@ -69,6 +94,14 @@ unsafe fn text(st: *mut c_void, i: c_int) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn raw_columns_distinguish_null_empty_and_binary() {
+        let db = Db::open(Path::new(":memory:")).unwrap();
+        let rows = db.raw_rows(c"SELECT NULL, x'', '', x'00ff8000', ?1, 'ş'", 42).unwrap();
+        assert_eq!(rows, [vec![None, Some(vec![]), Some(vec![]), Some(vec![0, 255, 128, 0]), Some(b"42".to_vec()), Some("ş".as_bytes().to_vec())]]);
+        assert!(db.raw_rows(c"SELECT 1 WHERE 0", 0).unwrap().is_empty());
+        assert!(db.raw_rows(c"SELECT * FROM missing", 0).is_none());
+    }
     #[test]
     fn values_come_as_text() {
         let db = Db::open(Path::new(":memory:")).unwrap();

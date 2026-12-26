@@ -5,22 +5,33 @@ use crate::search::fold;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 
-/// The clipboard can report the same capture more than once. Use the stash's
-/// content identity, never a global cooldown that would swallow different shots.
+/// Tagged captures and untagged clipboard images have independent ID spaces.
 #[derive(Default)]
-pub struct ShotOffers(Option<(u64, Instant)>);
+pub struct ShotOffers {
+    content: Option<(u64, Instant)>,
+    capture: Option<(u64, Instant)>,
+}
 
 impl ShotOffers {
     pub fn accept(&mut self, id: u64, now: Instant) -> bool {
-        if self.0.is_some_and(|(last, at)| last == id && now.saturating_duration_since(at) < Duration::from_millis(1250)) {
+        if self.content.is_some_and(|(last, at)| last == id && now.saturating_duration_since(at) < Duration::from_millis(1250)) {
             return false;
         }
-        self.0 = Some((id, now));
+        self.content = Some((id, now));
+        true
+    }
+
+    /// Two captures of identical pixels still deserve separate flights.
+    pub fn accept_capture(&mut self, capture_id: u64, now: Instant) -> bool {
+        if self.capture.is_some_and(|(last, at)| last == capture_id && now.saturating_duration_since(at) < Duration::from_secs(10)) {
+            return false;
+        }
+        self.capture = Some((capture_id, now));
         true
     }
 
     pub fn recent(&self, now: Instant) -> bool {
-        self.0.is_some_and(|(_, at)| now.saturating_duration_since(at) < Duration::from_secs(5))
+        [self.content, self.capture].into_iter().flatten().any(|(_, at)| now.saturating_duration_since(at) < Duration::from_secs(5))
     }
 }
 
@@ -192,6 +203,19 @@ impl Stash {
     const PICTURE_BYTES: u64 = 400_000_000;
     const TEXT_BYTES: u64 = 1_500_000;
 
+    /// Append legacy pins in their original newest-first order, behind existing
+    /// items. Importing history must never evict an unrelated clipboard item.
+    pub fn import_pinned(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|item| item.kind == kind) {
+            item.pinned = true;
+            item.picture = item.picture.or(picture);
+            return false;
+        }
+        self.next += 1;
+        self.items.push(StashItem { id: self.next, at, pinned: true, kind, picture });
+        true
+    }
+
     /// The same thing copied again moves up. Returns image files that fell out.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {
         let mut new = match self.items.iter().position(|x| x.kind == kind) {
@@ -264,6 +288,21 @@ fn images(v: &[StashItem]) -> Vec<String> {
 mod tests {
     use super::*;
     #[test]
+    fn tagged_captures_have_an_independent_ten_second_window() {
+        let mut offers = ShotOffers::default();
+        let now = Instant::now();
+        assert!(offers.accept_capture(42, now));
+        assert!(offers.recent(now));
+        assert!(offers.accept(42, now));
+        assert!(!offers.accept_capture(42, now + Duration::from_millis(9999)));
+        let later = now + Duration::from_secs(10);
+        assert!(offers.accept_capture(42, later));
+        assert!(offers.accept_capture(43, later));
+        assert!(!offers.accept_capture(43, later));
+        assert!(offers.accept_capture(42, later));
+    }
+
+    #[test]
     fn one_flight_per_capture_not_one_per_clipboard_message() {
         let mut offers = ShotOffers::default();
         let now = Instant::now();
@@ -286,6 +325,26 @@ mod tests {
         StashKind::Image(format!("{n}.png"))
     }
     const SHOT: Picture = Picture { w: 8, h: 6, bytes: 900, shot: true };
+
+    #[test]
+    fn pin_import_preserves_order_and_never_trims_history() {
+        let mut s = Stash::default();
+        s.push(image("live"), 10, Some(SHOT));
+        let live = s.items[0].clone();
+        let large = Picture { bytes: Stash::PICTURE_BYTES, ..SHOT };
+        assert!(s.import_pinned(image("newer"), 9, Some(large)));
+        assert!(s.import_pinned(text("older"), 8, None));
+        assert!(!s.import_pinned(image("newer"), 7, None));
+        assert_eq!(s.items.len(), 3);
+        assert_eq!(s.items[0], live);
+        assert_eq!(s.items[1].picture, Some(large));
+        assert_eq!(s.find("", Sort::All), [2, 3, 1]);
+        assert!(!s.import_pinned(image("live"), 6, None));
+        assert!(s.items[0].pinned);
+        assert_eq!((s.items[0].id, s.items[0].at), (live.id, live.at));
+        assert!(s.clear().is_empty());
+        assert_eq!(s.items.len(), 3);
+    }
 
     #[test]
     fn moves_up_and_forgets() {

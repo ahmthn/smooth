@@ -28,7 +28,6 @@ fast_image_resize = "5"
 base64 = "0.22"
 png = "0.17"
 tiff = "0.9"
-rusqlite = { version = "0.37", features = ["bundled"] }
 sha2 = "0.10"
 thiserror = "2"
 windows-numerics = "0.3"

@@ -87,8 +87,63 @@ impl App {
         if editing {
             self.sketch = Some(id);
         } else if let Some(p) = c.small.filter(|_| shot) {
-            self.offer(id, p);
+            self.offer(id, p, c.shot_id);
         }
+    }
+    /// One-time idempotent migration of pinned items from legacy UltraSS `pano.sqlite3`.
+    /// Marker is written ONLY after `stash.json` is durably saved.
+    pub fn migrate_legacy_pins(&mut self) {
+        let marker = util::data_dir().join("tools").join("pins_migrated.v1");
+        if marker.is_file() {
+            return;
+        }
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
+        let db_path = std::path::PathBuf::from(local).join("UltraSS").join("pano.sqlite3");
+        if !db_path.is_file() {
+            return;
+        }
+        if smooth_platform::sqlite::Db::open(&db_path).is_none() {
+            return;
+        }
+        let pins = smooth_platform::pin_import::load_legacy_pins(&db_path);
+        let before = self.st.stash.items.clone();
+        let mut imported = 0usize;
+        for pin in pins {
+            let at = if pin.at > 0 { pin.at } else { util::now() };
+            match pin.kind {
+                smooth_platform::pin_import::LegacyPinKind::Text(t) => {
+                    if self.st.stash.import_pinned(StashKind::Text(t), at, None) {
+                        imported += 1;
+                    }
+                }
+                smooth_platform::pin_import::LegacyPinKind::Png(bytes) => {
+                    if let Ok(px) = smooth_platform::image::decode(&bytes, 0) {
+                        if let Some((path, pic)) = crate::jobs::store_stash_picture(&px, Some(&bytes), false) {
+                            if self.st.stash.import_pinned(StashKind::Image(path), at, Some(pic)) {
+                                imported += 1;
+                            }
+                        }
+                    }
+                }
+                smooth_platform::pin_import::LegacyPinKind::Image(px) => {
+                    if let Some((path, pic)) = crate::jobs::store_stash_picture(&px, None, false) {
+                        if self.st.stash.import_pinned(StashKind::Image(path), at, Some(pic)) {
+                            imported += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if self.st.stash.items != before {
+            if smooth_core::store::save(&file("stash.json"), &self.st.stash).is_err() {
+                return;
+            }
+            self.dirty |= topic::LISTS;
+        }
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&marker, format!("migrated={imported}\n"));
     }
     pub fn keep(&mut self, k: StashKind) {
         self.keep_as(k, None);
@@ -294,13 +349,17 @@ impl App {
 
     // A screenshot on offer.
 
-    fn offer(&mut self, id: u64, p: Pixels) {
+    fn offer(&mut self, id: u64, p: Pixels, shot_id: Option<u64>) {
         if !self.st.cfg.alerts.shots || self.game {
             return;
         }
         let Some(path) = self.st.stash.get(id).and_then(|i| i.face()).map(str::to_string) else { return };
         let now = Instant::now();
-        if !self.shots.accept(id, now) {
+        let accepted = match shot_id {
+            Some(cid) => self.shots.accept_capture(cid, now),
+            None => self.shots.accept(id, now),
+        };
+        if !accepted {
             return;
         }
         self.stop_flight();

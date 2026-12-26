@@ -338,6 +338,7 @@ impl App {
             quit: false,
         };
         a.tool_broker = Some(crate::tools::broker::start(a.link.clone()));
+        a.migrate_legacy_pins();
         a.tidy();
         a.look();
         a.windows();

@@ -12,6 +12,7 @@ use smooth_shapes::color::Palette;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ultrass_imaging::capture::{
@@ -25,7 +26,7 @@ use ultrass_imaging::ocr::{recognize_text, OcrOutcome};
 use ultrass_imaging::stitch::capture_scrolling_region;
 use ultrass_imaging::superres::{bgra_to_cf_dib, process_super_resolution, ScaleMode};
 use ultrass_imaging::BgraImage;
-use ultrass_platform::clipboard::{copy_dib, copy_text};
+use ultrass_platform::clipboard::{copy_dib, copy_dib_shot, copy_text};
 use ultrass_platform::shell_helpers::pick_image_file_dialog;
 use ultrass_platform::single_instance::CaptureGuard;
 use ultrass_platform::sound::play_shutter_sound;
@@ -131,6 +132,12 @@ fn save(img: &BgraImage, settings: &Settings) -> Result<(PathBuf, Vec<RecentCapt
     Ok((path, list_recent_captures(&dir, 12)))
 }
 
+fn next_capture_id() -> u64 {
+    static SEQ: AtomicU32 = AtomicU32::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u64;
+    ((std::process::id() as u64) << 32) | seq
+}
+
 fn process(img: BgraImage, mode: ScaleMode, settings: Settings) -> Result<Output, String> {
     let out = process_super_resolution(&img, mode).map_err(|e| e.to_string())?;
     let mut detail = format!(
@@ -140,7 +147,7 @@ fn process(img: BgraImage, mode: ScaleMode, settings: Settings) -> Result<Output
     drop(img);
     let mut ok = true;
     if settings.clipboard {
-        if copy_dib(&out.dib).is_ok() {
+        if copy_dib_shot(&out.dib, next_capture_id()).is_ok() {
             detail.push_str(" · Panoda");
         } else {
             detail.push_str(" · Pano hatası");
