@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
     Island(Island),
+    Desktop,
     Home,
     Start,
     Code,
@@ -145,6 +146,7 @@ pub enum Act {
     Open(What),
     Toggle(What),
     Close,
+    ShowDesktop,
     App(String),
     Windows(String),
     Launch(String),

@@ -48,6 +48,8 @@ pub enum Tick {
     Tip,
     /// The pointer left a preview.
     Unhover,
+    /// The pointer left an open bar panel.
+    PanelLeave,
     /// Nothing has come of what was started.
     Passing,
     /// Put what was chosen where the user was writing.
@@ -160,6 +162,8 @@ pub struct App {
     walls: HashMap<isize, Rc<Bitmap>>,
     /// How full each limit was at the last look: account, limit, length.
     used_up: HashMap<(String, String, i64), f32>,
+    /// Next limits refresh should bypass long caches (e.g. when opening the AI panel).
+    limits_force: bool,
     /// When T3 Code last wrote something.
     agents_at: Option<(u64, std::time::SystemTime)>,
     // The pointer and the keyboard.
@@ -179,6 +183,12 @@ pub struct App {
     pub focus_name: String,
     /// The panel was opened by pointing, so it leaves with the pointer and never takes the keyboard.
     pub soft: bool,
+    /// Auto-close on pointer leave is armed (starts false for keyboard-opened panels until hovered).
+    pub panel_leave_armed: bool,
+    /// User typed non-empty text in the currently open panel; pause auto-close while composing.
+    pub panel_typed: bool,
+    /// When the pointer was first observed outside the open bar panel.
+    panel_left_at: Option<Instant>,
     /// Whose keyboard it was before a panel took it.
     before: isize,
     active: bool,
@@ -272,6 +282,7 @@ impl App {
             lister: wins::Lister::default(),
             walls: HashMap::new(),
             used_up: HashMap::new(),
+            limits_force: false,
             agents_at: None,
             hover: None,
             pointer: None,
@@ -283,6 +294,9 @@ impl App {
             focus: None,
             focus_name: String::new(),
             soft: false,
+            panel_leave_armed: false,
+            panel_typed: false,
+            panel_left_at: None,
             before: 0,
             passing: None,
             active: false,
@@ -573,6 +587,7 @@ impl App {
                     self.close(false);
                 }
             }
+            Tick::PanelLeave => self.check_panel_hover(),
             Tick::Reveal => {
                 if let Some(s) = self.screens.iter().find(|s| s.side != Side::Here && !self.covered.contains(&s.m.id) && self.at_edge(s)) {
                     self.revealed = Some(s.m.id);
@@ -626,7 +641,8 @@ impl App {
                 }
             }
             Tick::Limits => {
-                jobs::limits(&self.link, &self.st.cfg.ai);
+                let force = std::mem::take(&mut self.limits_force);
+                jobs::limits(&self.link, &self.st.cfg.ai, force);
                 self.after(Tick::Limits, if self.st.cfg.bar.order.contains(&Island::Ai) { 60_000 } else { 600_000 });
             }
             Tick::Agents if self.st.cfg.alerts.agents != Agents::Off => {
@@ -1188,6 +1204,7 @@ impl App {
     pub fn take_over(&mut self) {
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
+        os::banner::set(on && self.st.cfg.alerts.hide_windows_banners);
         keys::WIN.store(on && g.win_key, Relaxed);
         keys::ALT_TAB.store(on && g.alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
@@ -1463,11 +1480,68 @@ impl App {
         self.screens.iter().find(|s| s.m.id == id)
     }
 
+    pub fn auto_closable(w: &What) -> bool {
+        matches!(w, What::Home | What::Quick(_) | What::Widget(_) | What::Weather | What::Start | What::Clips)
+    }
+    pub fn panel_leave_paused(&self) -> bool {
+        !self.st.cfg.bar.auto_close_panels
+            || self.soft
+            || !matches!(self.grab, crate::input::Grab::None)
+            || self.shown.menu.is_some()
+            || self.tray_menu.is_some()
+            || self.taking.is_some()
+            || self.shown.picker.is_some()
+            || self.st.wifi_ask.is_some()
+            || self.panel_typed
+    }
+    pub fn pointer_in_panel(&self) -> bool {
+        let Some(p) = &self.shown.panel else { return false };
+        let Some(s) = self.screen(p.monitor) else { return false };
+        let (px, py) = self.pointer();
+        s.panel_zone_contains(&self.st, p, px, py)
+    }
+    pub fn check_panel_hover(&mut self) {
+        if !self.panel().is_some_and(Self::auto_closable) {
+            self.panel_left_at = None;
+            self.cancel(Tick::PanelLeave);
+            return;
+        }
+        if self.panel_leave_paused() {
+            self.panel_left_at = None;
+            self.later(Tick::PanelLeave, 150);
+            return;
+        }
+        if self.pointer_in_panel() {
+            self.panel_leave_armed = true;
+            self.panel_left_at = None;
+            self.later(Tick::PanelLeave, 120);
+        } else if !self.panel_leave_armed {
+            self.panel_left_at = None;
+            self.later(Tick::PanelLeave, 120);
+        } else {
+            let since = *self.panel_left_at.get_or_insert_with(Instant::now);
+            let elapsed = since.elapsed();
+            if elapsed >= Duration::from_millis(320) {
+                self.close(true);
+            } else {
+                let rem = 320u64.saturating_sub(elapsed.as_millis() as u64).max(30);
+                self.later(Tick::PanelLeave, rem);
+            }
+        }
+    }
+
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
+        self.cancel(Tick::PanelLeave);
+        self.panel_leave_armed = true;
+        self.panel_typed = false;
+        self.panel_left_at = None;
+        if Self::auto_closable(&what) {
+            self.after(Tick::PanelLeave, 120);
+        }
         // A screen that has just lost its bar cannot show anything.
         let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
             Some(p) => p.monitor,
@@ -1562,7 +1636,10 @@ impl App {
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
-            What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
+            What::Widget(Island::Ai) => {
+                self.limits_force = true;
+                self.after(Tick::Limits, 0);
+            }
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
                 self.screen_time();
@@ -1597,6 +1674,10 @@ impl App {
         let _ = self.to.audio.send(audio::Cmd::Watch(false));
         self.focus = None;
         self.soft = false;
+        self.panel_leave_armed = false;
+        self.panel_typed = false;
+        self.panel_left_at = None;
+        self.cancel(Tick::PanelLeave);
         self.switch_cursor = None;
         self.dirty |= topic::VIEW;
         self.later(Tick::Trim, 5000);
@@ -1614,6 +1695,7 @@ impl App {
         if self.shown.menu.take().is_some() {
             self.focus = None;
             self.dirty |= topic::VIEW;
+            self.check_panel_hover();
         }
     }
     pub fn open_menu(&mut self, what: What, monitor: isize, x: f32, y: f32) {
@@ -1721,8 +1803,11 @@ impl App {
     }
 
     fn clear_tray_menu(&mut self) {
-        self.tray_menu = None;
+        let had = self.tray_menu.take().is_some();
         self.cancel(Tick::TrayMenu);
+        if had {
+            self.check_panel_hover();
+        }
     }
 
     fn tray_foreground(&mut self, settled: bool) {
@@ -1968,10 +2053,14 @@ impl App {
             self.st.events.clear();
             self.later(Tick::Calendars, 0);
         }
+        if was.alerts.hide_windows_banners != now.alerts.hide_windows_banners {
+            os::banner::set(!self.run.trial && now.alerts.hide_windows_banners);
+        }
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);
         }
         if was.ai != now.ai {
+            self.limits_force = true;
             self.after(Tick::Limits, 0);
         }
         if now.general.updates && !was.general.updates {
@@ -1986,6 +2075,9 @@ impl App {
         }
         if was.bar.pins != now.bar.pins || was.bar.start_pins != now.bar.start_pins {
             crate::search::pins_changed(&mut self.st);
+        }
+        if was.bar.auto_close_panels != now.bar.auto_close_panels {
+            self.check_panel_hover();
         }
         if was.bar.icons != now.bar.icons || was.bar.magnify != now.bar.magnify || was.bar.icon_size != now.bar.icon_size {
             self.after(Tick::Restyle, 0);
@@ -2026,6 +2118,7 @@ impl App {
         self.screen_time();
         self.save();
         audio::stop_listening();
+        os::banner::stop();
         keys::stop();
         tray::stop();
         self.screens.clear();

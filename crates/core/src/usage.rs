@@ -158,19 +158,43 @@ pub fn claude(json: &str, seen: i64) -> Option<Plan> {
     (!windows.is_empty()).then(|| Plan { id: "claude".into(), name: "Claude".into(), maker: "Claude".into(), windows, seen, spare: 0 })
 }
 
+fn codex_limits(limits: &Value, seen: i64) -> Option<Plan> {
+    let mut windows = vec![];
+    for k in ["primary", "secondary"] {
+        let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
+        let Some(used) = num(w, &["used_percent", "usedPercent"]) else { continue };
+        let long = num(w, &["window_minutes", "windowDurationMins"])
+            .map(|m| length(Some(m)))
+            .unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
+        let Some(resets_at) = num(w, &["resets_at", "resetsAt", "reset_at"])
+            .map(secs)
+            .or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t)))
+        else {
+            continue;
+        };
+        windows.push(Window { label: String::new(), used: used as f32, resets_at, length: long });
+    }
+    (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
+}
+
+/// Live limits returned by `codex app-server` (`account/rateLimits/read`).
+pub fn codex_rpc(json: &str, seen: i64) -> Option<Plan> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let limits = v
+        .pointer("/result/rateLimitsByLimitId/codex")
+        .or_else(|| v.pointer("/result/rateLimits"))
+        .or_else(|| v.pointer("/rateLimitsByLimitId/codex"))
+        .or_else(|| v.get("rateLimits"))?;
+    codex_limits(limits, seen)
+}
+
 /// The last limits recorded in a Codex session file (one JSON object per line).
 pub fn codex(jsonl: &str, seen: i64) -> Option<Plan> {
     jsonl.lines().rev().filter(|l| l.contains("rate_limits")).find_map(|l| {
         let v: Value = serde_json::from_str(l).ok()?;
         let limits = v.pointer("/payload/rate_limits").or_else(|| v.get("rate_limits"))?;
-        let mut windows = vec![];
-        for k in ["primary", "secondary"] {
-            let Some(w) = limits.get(k).filter(|w| w.is_object()) else { continue };
-            let long = num(w, &["window_minutes"]).map(|m| length(Some(m))).unwrap_or(if k == "primary" { 5 * 3600 } else { 7 * DAY });
-            let resets_at = num(w, &["resets_at", "resetsAt", "reset_at"]).map(secs).or_else(|| num(w, &["resets_in_seconds"]).map(|t| seen + secs(t)))?;
-            windows.push(Window { label: String::new(), used: num(w, &["used_percent", "usedPercent"])? as f32, resets_at, length: long });
-        }
-        (!windows.is_empty()).then(|| Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows, seen, spare: 0 })
+        let ts = v.get("timestamp").and_then(moment).unwrap_or(seen);
+        codex_limits(limits, ts)
     })
 }
 
@@ -326,8 +350,21 @@ mod tests {
     }
     #[test]
     fn reads_the_last_codex_line() {
-        let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits";
-        assert_eq!(codex(f, 100).unwrap().windows, [win(46.0, 99, 18000), win(61.0, 110, 7 * DAY)]);
+        let f = "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"primary\":{\"used_percent\":10.0,\"window_minutes\":300,\"resets_at\":50}}}}\n{\"x\":1}\n{\"timestamp\":\"1970-01-01T00:01:40Z\",\"payload\":{\"rate_limits\":{\"primary\":{\"used_percent\":46.0,\"window_minutes\":300,\"resets_at\":99},\"secondary\":{\"used_percent\":61.0,\"window_minutes\":10080,\"resets_in_seconds\":10}}}}\nbroken rate_limits";
+        let p = codex(f, 50).unwrap();
+        assert_eq!(p.seen, 100);
+        assert_eq!(p.windows, [win(46.0, 99, 18000), win(61.0, 110, 7 * DAY)]);
+    }
+    #[test]
+    fn reads_codex_rpc() {
+        let j = r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":1,"windowDurationMins":300,"resetsAt":500}},"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":9,"windowDurationMins":300,"resetsAt":1000},"secondary":{"usedPercent":15,"windowDurationMins":10080,"resetsAt":2000}}}}}"#;
+        let p = codex_rpc(j, 42).unwrap();
+        assert_eq!((p.id.as_str(), p.name.as_str(), p.seen), ("codex", "Codex", 42));
+        assert_eq!(p.windows, [win(9.0, 1000, 18000), win(15.0, 2000, 7 * DAY)]);
+        let only_primary = r#"{"id":2,"result":{"rateLimits":{"primary":{"usedPercent":22,"windowDurationMins":300,"resetsAt":900},"secondary":null}}}"#;
+        let p2 = codex_rpc(only_primary, 77).unwrap();
+        assert_eq!(p2.windows, [win(22.0, 900, 18000)]);
+        assert_eq!(codex_rpc("{}", 0), None);
     }
     const T3: &str = r#"{"displayName":"Work","driver":"cursor","instanceId":"cursor_work","enabled":true,"auth":{"x":1},"usageLimits":{"checkedAt":"1970-01-02T00:00:10.500Z","windows":[
         {"id":"a","kind":"monthly","label":"Other Models","usedPercent":100,"resetsAt":"1970-01-03T01:00:00.000Z","windowDurationMins":44640},

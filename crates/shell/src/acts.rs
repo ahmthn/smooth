@@ -54,6 +54,11 @@ impl App {
                 }
             }
             Act::Close => self.close(true),
+            Act::ShowDesktop => {
+                self.close(false);
+                wins::toggle_desktop();
+                self.after(Tick::Windows, 200);
+            }
 
             Act::App(id) => self.app(&id, at.monitor),
             Act::Windows(id) => self.open(What::Windows(id), Some(at.monitor), Some(at.from)),

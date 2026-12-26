@@ -81,6 +81,17 @@ pub fn draw(ui: &mut Ui, i: Island) {
     island(&mut Flow { ui: Some(ui), sh, c, x: 0.0, h }, st, ctx, i);
 }
 
+/// The themed far-right quarter-circle corner that minimizes/restores all windows.
+pub fn desktop(ui: &mut Ui) {
+    let a = ui.p.area();
+    let r = crate::layout::DESKTOP_R;
+    let s = ui.spot(a, tr("Show desktop"), r, Act::ShowDesktop);
+    s.tip = Some(tr("Show desktop").into());
+    let bottom = ui.st.cfg.bar.edge == smooth_core::config::Edge::Bottom;
+    let (cx, cy) = (r * 0.56, if bottom { r * 0.56 } else { r * 1.44 });
+    ui.p.circle(cx, cy, 3.0, ui.c.accent.alpha(0.75));
+}
+
 /// What an island says, in words.
 fn detail(st: &State, i: Island) -> String {
     let s = &st.stats;

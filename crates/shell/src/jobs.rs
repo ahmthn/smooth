@@ -381,17 +381,18 @@ pub fn agents(link: &Link) {
     });
 }
 /// Reads the limits the tools left on this computer, and whatever else the settings name.
-pub fn limits(link: &Link, cfg: &smooth_core::config::Ai) {
+pub fn limits(link: &Link, cfg: &smooth_core::config::Ai, force: bool) {
     let (link, cfg) = (link.clone(), cfg.clone());
     thread("limits", move || {
         let f = claude_file();
         let mut all: Vec<Plan> = std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)).into_iter().collect();
-        if cfg.codex {
-            all.extend(codex());
-        }
-        if cfg.antigravity {
-            all.extend(antigravity());
-        }
+        let (codex_plan, agy_plan) = std::thread::scope(|s| {
+            let c = cfg.codex.then(|| s.spawn(move || crate::codex::read(force)));
+            let a = cfg.antigravity.then(|| s.spawn(move || antigravity(force)));
+            (c.and_then(|h| h.join().ok().flatten()), a.and_then(|h| h.join().ok().flatten()))
+        });
+        all.extend(codex_plan);
+        all.extend(agy_plan);
         let files = t3_files();
         let mut t3: Vec<Plan> = files.iter().flatten().filter_map(|f| usage::t3(&std::fs::read_to_string(f).ok()?)).collect();
         // It reads all accounts together, so one that stayed behind was removed there.
@@ -448,15 +449,21 @@ fn agy_exe() -> Option<PathBuf> {
 }
 
 /// Antigravity quotas via the official `agy usage --json` CLI, cached for five minutes.
-fn antigravity() -> Option<Plan> {
+fn antigravity(force: bool) -> Option<Plan> {
+    use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const FORCE_MIN_SECS: u64 = 10;
+    const TIMEOUT: Duration = Duration::from_secs(8);
+    static IN_FLIGHT: Mutex<()> = Mutex::new(());
     static KEPT: Mutex<Option<(Instant, u64, Option<Plan>)>> = Mutex::new(None);
+    let _guard = IN_FLIGHT.lock().unwrap();
     let prev = {
         let kept = KEPT.lock().unwrap();
         if let Some((at, ttl, plan)) = kept.as_ref() {
-            if at.elapsed().as_secs() < *ttl {
+            let limit = if force { FORCE_MIN_SECS.min(*ttl) } else { *ttl };
+            if at.elapsed().as_secs() < limit {
                 return plan.clone();
             }
             plan.clone()
@@ -474,40 +481,33 @@ fn antigravity() -> Option<Plan> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .spawn()
         .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| usage::antigravity(&String::from_utf8_lossy(&o.stdout), os::util::now()));
+        .and_then(|mut child| {
+            let mut stdout = child.stdout.take()?;
+            let (tx, rx) = channel::<Vec<u8>>();
+            std::thread::spawn(move || {
+                let mut buf = vec![];
+                let _ = stdout.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+            let out = rx.recv_timeout(TIMEOUT).ok();
+            let ok = match out {
+                Some(_) => child.wait().ok().is_some_and(|s| s.success()),
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    false
+                }
+            };
+            ok.then_some(out?).and_then(|b| usage::antigravity(&String::from_utf8_lossy(&b), os::util::now()))
+        });
     let (ttl, result) = match fresh {
         Some(p) => (290, Some(p)),
         None => (60, prev),
     };
     *KEPT.lock().unwrap() = Some((Instant::now(), ttl, result.clone()));
     result
-}
-
-fn codex() -> Option<Plan> {
-    use std::io::{Read, Seek, SeekFrom};
-    let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
-    // Year, month, day: the newest folders are the last ones by name.
-    let newest = |p: &PathBuf| {
-        let mut v: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        v.sort();
-        v.reverse();
-        v
-    };
-    let days = newest(&root).into_iter().take(2).flat_map(|y| newest(&y).into_iter().take(2)).flat_map(|m| newest(&m).into_iter().take(4));
-    let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
-    files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.iter().take(5).find_map(|(at, f)| {
-        // The limits are repeated all the time, so the end of the file is enough.
-        let mut f = std::fs::File::open(f).ok()?;
-        let len = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
-        let mut b = vec![];
-        f.read_to_end(&mut b).ok()?;
-        usage::codex(&String::from_utf8_lossy(&b), *at)
-    })
 }
 
 /// `screens`: the ones that need a blurred picture, as id, x, y, width, height.

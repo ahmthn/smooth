@@ -221,6 +221,7 @@ impl App {
         let win = self.screens[n].input;
         let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
         self.pointer = at.map(|(x, y)| (win, x, y));
+        self.check_panel_hover();
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         if hit == self.hover {
             if let (true, Some((x, _))) = (over_apps, at) {
@@ -349,7 +350,7 @@ impl App {
             // The menu was in the way of whatever is under it: this click only closed it.
             return;
         }
-        if button == Button::Left && self.screens[n].in_desktop_corner_px(&self.st, rx, ry) {
+        if button == Button::Left && !matches!(hit, Some((Slot::Desktop, _))) && self.screens[n].in_desktop_corner_px(&self.st, rx, ry) {
             self.close(false);
             wins::toggle_desktop();
             self.after(Tick::Windows, 200);
@@ -483,6 +484,8 @@ impl App {
         // What was pressed may have taken the bar off this screen.
         if let Some(n) = self.screens.iter().position(|s| s.m.id == monitor) {
             self.point(n, Some((x, y)));
+        } else {
+            self.check_panel_hover();
         }
     }
     /// The button was released where we could not see it.
@@ -511,6 +514,7 @@ impl App {
             }
             Grab::Text(..) => {}
         }
+        self.check_panel_hover();
     }
 
     fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32) {
@@ -718,6 +722,10 @@ impl App {
     }
     /// The text of a field is different now.
     pub fn edited(&mut self, f: Field) {
+        self.panel_typed = !self.st.draft(f).trim().is_empty();
+        if self.panel_typed {
+            self.cancel(Tick::PanelLeave);
+        }
         match f {
             Field::Search => {
                 (self.st.results, self.st.selected) = (crate::search::results(&self.st, self.st.draft(f)), 0);
@@ -970,7 +978,8 @@ impl App {
             if a.panel() == Some(&w) && !a.soft {
                 a.close(true)
             } else {
-                a.open(w, Some(a.here()), None)
+                a.open(w, Some(a.here()), None);
+                a.panel_leave_armed = false;
             }
         };
         match k {
@@ -986,6 +995,7 @@ impl App {
             Key::Quick => toggle(self, What::Quick(Quick::Main)),
             Key::Tray => {
                 self.open(What::Quick(Quick::Main), Some(self.here()), None);
+                self.panel_leave_armed = false;
                 // The icons only have places once Quick settings has been painted.
                 self.focus_tray = true;
             }

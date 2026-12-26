@@ -10,6 +10,9 @@ written in Rust, drawn by the compositor that Windows itself uses. No browser en
 > **State: 0.5, early.** It runs, and it is careful with your taskbar, but it is young, so expect
 > rough edges. `smooth --try` starts it next to the normal taskbar and changes nothing.
 
+> **Fork notice:** This is a modified fork of [fursonek/smooth](https://github.com/fursonek/smooth) under the GNU GPL v3 licence.
+> Notable additions in this fork: full Turkish (`tr`) localization, native Antigravity (`agy` CLI) & live Codex (`app-server` RPC) AI quota tracking, native Mobile Hotspot quick tile, themed quarter-circle Show Desktop corner, auto-closing panels on pointer leave, optional native Windows toast banner suppression, and Wi-Fi/brightness/motion refinements.
+
 ## What it does
 
 **The bar** has one island per thing: apps, date and weather, memory, processor, disks, network, AI plan limits, GitHub

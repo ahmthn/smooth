@@ -10,8 +10,19 @@ use std::cmp::Ordering;
 
 pub const GAP: f32 = 8.0;
 pub const MARGIN: f32 = 8.0;
+/// Radius of the quarter-circle "Show desktop" glass at the far-right screen corner.
+pub const DESKTOP_R: f32 = 26.0;
+/// Kept free on the edge so islands never overlap the corner Show Desktop glass.
+pub const DESKTOP_RESERVE: f32 = DESKTOP_R + MARGIN;
 /// The strip kept free for the bar.
 pub const STRIP: f32 = bar::PILL_H + MARGIN * 2.0 - 4.0;
+
+/// Full circle centred on the far-right screen corner; the screen clips it to a quarter-circle.
+pub fn desktop_rect(st: &State, ctx: Ctx) -> Rect {
+    let d = DESKTOP_R * 2.0;
+    let y = if st.cfg.bar.edge == Edge::Bottom { ctx.h - DESKTOP_R } else { -DESKTOP_R };
+    rect(ctx.w - DESKTOP_R, y, d, d)
+}
 
 /// Places in units of the interface, on a screen of `w`×`h` such units. Fills in `ctx.apps`.
 /// `grown`: an island that has turned into a panel of that size; the others make room for it.
@@ -25,7 +36,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     let n = st.tasks_on(ctx.monitor).len();
     loop {
         let others: f32 = items.iter().filter(|i| i.kind != Island::Apps).map(|i| i.w + GAP).sum();
-        let (least, room) = (10.0 + bar::SLOT, ctx.w - MARGIN * 2.0 - others);
+        let (least, room) = (10.0 + bar::SLOT, ctx.w - DESKTOP_RESERVE * 2.0 - others);
         ctx.apps = fit_apps(n, bar::SLOT, least, room);
         if ctx.apps >= n.min(4) && room >= least {
             break;
@@ -47,7 +58,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
             Ordering::Equal => 0.5,
             Ordering::Greater => 0.0,
         };
-        placed = grow(&placed, i, s.0, hold, ctx.w, GAP, MARGIN);
+        placed = grow(&placed, i, s.0, hold, ctx.w, GAP, DESKTOP_RESERVE);
     }
     let bottom = st.cfg.bar.edge == Edge::Bottom;
     let line = if bottom { ctx.h - MARGIN - bar::PILL_H / 2.0 } else { MARGIN + bar::PILL_H / 2.0 };

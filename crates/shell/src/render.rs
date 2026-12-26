@@ -471,6 +471,9 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
                     glass(p, st, r, views::radius(&what, r.h));
                     view(p, st, ctx, &what, r);
                 }
+                let dr = layout::desktop_rect(st, ctx).offset(0.0, h - ctx.h);
+                glass(p, st, dr, views::radius(&What::Desktop, dr.h));
+                view(p, st, ctx, &What::Desktop, dr);
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);

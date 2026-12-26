@@ -137,7 +137,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
             WM_LBUTTONUP => push(Ev::Release(me, Button::Left, x, y)),
             WM_RBUTTONUP => push(Ev::Release(me, Button::Right, x, y)),
             WM_MBUTTONUP => push(Ev::Release(me, Button::Middle, x, y)),
-            WM_CAPTURECHANGED => push(Ev::Lost),
+            WM_CAPTURECHANGED => {
+                WATCHED.set(0);
+                push(Ev::Lost);
+            }
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x, y };
                 let _ = ScreenToClient(h, &mut p);
@@ -309,6 +312,7 @@ pub fn captured() -> bool {
     unsafe { !GetCapture().is_invalid() }
 }
 pub fn capture(h: Option<isize>) {
+    WATCHED.set(0);
     unsafe {
         match h {
             Some(h) => {
