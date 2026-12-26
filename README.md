@@ -12,6 +12,8 @@ written in Rust, drawn by the compositor that Windows itself uses. No browser en
 
 > **Fork notice:** This is a modified fork of [fursonek/smooth](https://github.com/fursonek/smooth) under the GNU GPL v3 licence.
 > Notable additions in this fork: full Turkish (`tr`) localization, native Antigravity (`agy` CLI) & live Codex (`app-server` RPC) AI quota tracking, native Mobile Hotspot quick tile, themed quarter-circle Show Desktop corner, auto-closing panels on pointer leave, optional native Windows toast banner suppression, and Wi-Fi/brightness/motion refinements.
+>
+> **Download:** [smooth.exe (Latest Release)](https://github.com/ahmthn/smooth/releases/latest)
 
 ## What it does
 
