@@ -108,6 +108,7 @@ impl App {
         };
         let before = self.st.stash.items.clone();
         let mut imported = 0usize;
+        let mut had_error = false;
         for pin in pins {
             let at = if pin.at > 0 { pin.at } else { util::now() };
             match pin.kind {
@@ -122,7 +123,11 @@ impl App {
                             if self.st.stash.import_pinned(StashKind::Image(path), at, Some(pic)) {
                                 imported += 1;
                             }
+                        } else {
+                            had_error = true;
                         }
+                    } else {
+                        had_error = true;
                     }
                 }
                 smooth_platform::pin_import::LegacyPinKind::Image(px) => {
@@ -130,6 +135,8 @@ impl App {
                         if self.st.stash.import_pinned(StashKind::Image(path), at, Some(pic)) {
                             imported += 1;
                         }
+                    } else {
+                        had_error = true;
                     }
                 }
             }
@@ -139,6 +146,9 @@ impl App {
                 return;
             }
             self.dirty |= topic::LISTS;
+        }
+        if had_error {
+            return;
         }
         if let Some(parent) = marker.parent() {
             let _ = std::fs::create_dir_all(parent);

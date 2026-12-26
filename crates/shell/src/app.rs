@@ -1180,7 +1180,7 @@ impl App {
             }
             Msg::ToolSettingsChanged => {
                 if crate::tools::settings::import_runtime_settings(&mut self.st.cfg, &util::data_dir()) {
-                    let _ = store::save(&file("config.toml"), &self.st.cfg);
+                    let _ = self.st.cfg.save(&file("config.toml"));
                     self.dirty |= topic::VIEW;
                 }
             }

@@ -231,12 +231,22 @@ pub fn run_tool_action(data_root: PathBuf, action: ToolAction, shell_running: bo
                 if dirty {
                     let pipe = tool_shell_pipe_name();
                     std::thread::spawn(move || {
-                        if pipe_exists(&pipe) {
-                            let _ = send_capture_message(
-                                &pipe,
-                                &CaptureMessage::SettingsChanged,
-                                FINISH_TIMEOUT,
-                            );
+                        for attempt in 0..3 {
+                            if pipe_exists(&pipe)
+                                && matches!(
+                                    send_capture_message(
+                                        &pipe,
+                                        &CaptureMessage::SettingsChanged,
+                                        FINISH_TIMEOUT,
+                                    ),
+                                    Some(CaptureMessage::CaptureReady { .. })
+                                )
+                            {
+                                return;
+                            }
+                            if attempt < 2 {
+                                std::thread::sleep(Duration::from_millis(250));
+                            }
                         }
                     });
                 }

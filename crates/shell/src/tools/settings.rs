@@ -327,6 +327,13 @@ mod tests {
         assert_eq!(cfg.capture.ocr_mode, "direct");
         assert_eq!(cfg.capture.format, "BMP (Ham Piksel - Sıkıştırmasız)");
         assert!(cfg.capture.folder.is_empty());
+        // Verify TOML persistence preserves imported settings and unrelated config.
+        let toml_path = dir.join("config.toml");
+        cfg.general.name = "Suleyman".into();
+        cfg.save(&toml_path).unwrap();
+        let reloaded = Config::parse(&fs::read_to_string(&toml_path).unwrap());
+        assert_eq!(reloaded.general.name, "Suleyman");
+        assert_eq!(reloaded.capture, cfg.capture);
         // Second call with identical file is a no-op (prevents echo loop).
         assert!(!import_runtime_settings(&mut cfg, &dir));
         fs::remove_dir_all(dir).unwrap();
