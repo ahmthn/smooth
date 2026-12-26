@@ -1,6 +1,6 @@
 //! What makes the bar feel alive: coming out from under the pointer, icons that give way and hop,
 //! light spreading from a click. All of it runs in the compositor. Sizes are physical pixels.
-use crate::glass::{fade, go, scale, single, span, ui_color, Glass};
+use crate::glass::{fade, fade_out, go, scale, single, span, ui_color, Glass};
 use crate::{Bitmap, Gfx, Painter};
 use smooth_motion::Spring;
 use smooth_shapes::color::Color;
@@ -35,6 +35,10 @@ impl Carrier {
         glass.rest(&visual.cast()?)?;
         Ok(Carrier { visual, gone: Cell::new(None) })
     }
+    /// Whether this carrier has already finished leaving.
+    pub fn is_hidden(&self) -> bool {
+        self.gone.get().is_some_and(|t| Instant::now() >= t)
+    }
     /// Out of sight, at once.
     pub fn stow(&self) -> Result<()> {
         self.gone.set(Some(Instant::now()));
@@ -56,7 +60,7 @@ impl Carrier {
         go(&self.visual, h!("Offset.X"), None, to.x, on, after)?;
         go(&self.visual, h!("Offset.Y"), None, to.y, on, after)?;
         scale(&self.visual, None, to.scale, on, after)?;
-        fade(&self.visual, None, 0.0, time, after)
+        fade_out(&self.visual, None, 0.0, time, after)
     }
 }
 

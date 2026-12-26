@@ -652,27 +652,33 @@ impl Overlay {
         let far = |r: Rect| if self.alone { 0.0 } else { (r.x - x).max(x - r.right()).max(0.0) };
         let list: Vec<_> = self.bar.iter().filter_map(|(i, s)| Some((*i, s, &self.carriers.iter().find(|c| c.0 == *i)?.1, which(*i)?))).collect();
         let (first, last) = list.iter().map(|l| far(l.1.rect)).fold((f32::MAX, 0.0f32), |a, f| (a.0.min(f), a.1.max(f)));
+        let leave_time = motion.retreat_fade();
         let mut longest = Duration::ZERO;
         for (i, s, c, on) in list {
             let f = far(s.rect);
             // Gathered under the pointer, from where they spread out.
             let pull = if self.alone { 0.0 } else { ((x - s.rect.cx()) * 0.24).clamp(-150.0, 150.0) * self.scale };
+            let near = (1.0 - f / 600.0).max(0.0);
             let _ = if on {
+                let hidden = c.is_hidden();
                 let after = motion.wave(f - first);
                 if i == Island::Apps {
-                    let _ = s.page.emerge(&cx, x - s.rect.x, after);
+                    let _ = s.page.emerge(&cx, x - s.rect.x, after, hidden);
                 }
                 // What grows from less swings further, so the place of the pointer stands out.
-                let near = (1.0 - f / 600.0).max(0.0);
                 c.enter(Away { x: pull, y: dy, scale: 0.66 - 0.36 * near }, motion.emerge(near), after, motion.content_out())
             } else {
-                // The furthest go first, the last one is where the pointer was.
-                let after = motion.wave((last - f) * 0.4);
-                longest = longest.max(after);
-                c.leave(Away { x: pull * 0.6, y: dy, scale: 0.72 }, motion.sink(), after, motion.popover())
+                // True reverse of enter: furthest islands dive first, gathering back toward the pointer.
+                let after = motion.wave(last - f);
+                let mut end = after;
+                if i == Island::Apps {
+                    end = end.max(s.page.submerge(&cx, x - s.rect.x, after).unwrap_or(after));
+                }
+                longest = longest.max(end);
+                c.leave(Away { x: pull, y: dy, scale: 0.66 - 0.36 * near }, motion.sink(), after, leave_time)
             };
         }
-        longest + motion.popover()
+        longest + leave_time
     }
 
     /// Step aside, or come back. `from`: where along the bar the pointer is, if it is on this screen.

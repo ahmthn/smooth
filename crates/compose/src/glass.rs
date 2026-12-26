@@ -415,7 +415,7 @@ pub fn drive(c: &Compositor, props: &CompositionPropertySet, name: &HSTRING, a: 
     }
 }
 
-pub fn fade(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration) -> Result<()> {
+fn fade_with(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration, easing: impl FnOnce(&Compositor) -> Result<CubicBezierEasingFunction>) -> Result<()> {
     let v: Visual = v.cast()?;
     if time.is_zero() {
         v.SetOpacity(to)?;
@@ -426,13 +426,21 @@ pub fn fade(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, dela
     if let Some(f) = from {
         a.InsertKeyFrame(0.0, f)?;
     }
-    a.InsertKeyFrameWithEasingFunction(1.0, to, &ease(&c)?)?;
+    a.InsertKeyFrameWithEasingFunction(1.0, to, &easing(&c)?)?;
     a.SetDuration(span(time))?;
     if !delay.is_zero() {
         a.SetDelayTime(span(delay))?;
         a.SetDelayBehavior(AnimationDelayBehavior::SetInitialValueBeforeDelay)?;
     }
     v.StartAnimation(h!("Opacity"), &a)
+}
+
+pub fn fade(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration) -> Result<()> {
+    fade_with(v, from, to, time, delay, ease)
+}
+
+pub fn fade_out(v: &impl Interface, from: Option<f32>, to: f32, time: Duration, delay: Duration) -> Result<()> {
+    fade_with(v, from, to, time, delay, ease_in)
 }
 
 /// Both sides of a visual's size, each animated on its own: other movements touch only one of them.
@@ -491,4 +499,9 @@ pub fn scale(v: &impl Interface, from: Option<f32>, to: f32, on: Option<Spring>,
 /// Quick start, long soft landing.
 pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
+}
+
+/// Slow start, quick finish: exact reverse of `ease`, so leaving visuals stay visible while sliding out.
+pub fn ease_in(c: &Compositor) -> Result<CubicBezierEasingFunction> {
+    c.CreateCubicBezierEasingFunction(Vector2 { X: 0.7, Y: 0.0 }, Vector2 { X: 0.84, Y: 0.0 })
 }
