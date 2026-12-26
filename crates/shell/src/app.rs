@@ -239,6 +239,8 @@ pub struct App {
     tool_capture: Option<crate::tools::capture::CaptureLease>,
     /// Background named-pipe broker for `smooth --tool` capture coordination.
     tool_broker: Option<crate::tools::broker::BrokerHandle>,
+    /// Multi-monitor Shift+Wheel screen zoomer (`Magnification.dll`).
+    zoomer: Option<os::zoom::Zoomer>,
     quit: bool,
 }
 
@@ -249,7 +251,12 @@ pub fn file(name: &str) -> PathBuf {
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
-        let cfg = Config::load(&file("config.toml"));
+        let mut cfg = Config::load(&file("config.toml"));
+        let data_dir = util::data_dir();
+        if crate::tools::settings::migrate_legacy_settings(&mut cfg, &data_dir) && cfg.save(&file("config.toml")).is_ok() {
+            crate::tools::settings::mark_settings_migrated(&data_dir);
+        }
+        crate::tools::settings::sync_runtime_settings(&cfg, &data_dir);
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -335,6 +342,7 @@ impl App {
             pins_were: vec![],
             tool_capture: None,
             tool_broker: None,
+            zoomer: None,
             quit: false,
         };
         a.tool_broker = Some(crate::tools::broker::start(a.link.clone()));
@@ -596,6 +604,9 @@ impl App {
                 if crate::tools::capture::expire_if_due(&mut self.tool_capture, Instant::now()) {
                     for s in &mut self.screens {
                         s.resume_after_capture(&self.st);
+                    }
+                    if let Some(z) = self.zoomer.as_ref() {
+                        z.resume_after_capture();
                     }
                     self.dirty |= topic::VIEW;
                 }
@@ -1108,6 +1119,9 @@ impl App {
                     let _ = reply.send(ultrass_protocol::CaptureMessage::Busy);
                     return;
                 }
+                if let Some(z) = self.zoomer.as_ref() {
+                    z.pause_for_capture();
+                }
                 for s in &mut self.screens {
                     s.suspend_for_capture();
                 }
@@ -1120,6 +1134,9 @@ impl App {
                     for s in &mut self.screens {
                         s.resume_after_capture(&self.st);
                     }
+                    if let Some(z) = self.zoomer.as_ref() {
+                        z.resume_after_capture();
+                    }
                     self.dirty |= topic::VIEW;
                     return;
                 }
@@ -1129,11 +1146,22 @@ impl App {
                 }
                 self.later(Tick::ToolCaptureTimeout, crate::tools::capture::LEASE_DURATION.as_millis() as u64);
             }
+            Msg::ToolRenew { id, pid, reply } => {
+                if crate::tools::capture::renew(&mut self.tool_capture, pid, id, Instant::now()) {
+                    self.later(Tick::ToolCaptureTimeout, crate::tools::capture::LEASE_DURATION.as_millis() as u64);
+                    let _ = reply.send(ultrass_protocol::CaptureMessage::CaptureReady { id });
+                } else {
+                    let _ = reply.send(ultrass_protocol::CaptureMessage::CaptureFailed { id, reason: "Lease expired".into() });
+                }
+            }
             Msg::ToolFinished { id, pid } => {
                 if crate::tools::capture::finish(&mut self.tool_capture, pid, id) {
                     self.cancel(Tick::ToolCaptureTimeout);
                     for s in &mut self.screens {
                         s.resume_after_capture(&self.st);
+                    }
+                    if let Some(z) = self.zoomer.as_ref() {
+                        z.resume_after_capture();
                     }
                     self.dirty |= topic::VIEW;
                 }
@@ -1143,6 +1171,9 @@ impl App {
                     self.cancel(Tick::ToolCaptureTimeout);
                     for s in &mut self.screens {
                         s.resume_after_capture(&self.st);
+                    }
+                    if let Some(z) = self.zoomer.as_ref() {
+                        z.resume_after_capture();
                     }
                     self.dirty |= topic::VIEW;
                 }
@@ -1326,6 +1357,16 @@ impl App {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
+        }
+        let zoom_on = on && !self.game && self.st.cfg.zoom.enabled;
+        let zoom_follow = self.st.cfg.zoom.follow_cursor;
+        if zoom_on {
+            match self.zoomer.as_ref() {
+                Some(z) => z.configure(true, zoom_follow),
+                None => self.zoomer = Some(os::zoom::Zoomer::start(true, zoom_follow)),
+            }
+        } else {
+            self.zoomer = None;
         }
         if on && g.replace_taskbar {
             taskbar::hide();
@@ -2209,7 +2250,11 @@ impl App {
         let st = &self.st;
         let mut ok = true;
         if u.config {
-            ok &= st.cfg.save(&file("config.toml")).is_ok();
+            let saved = st.cfg.save(&file("config.toml")).is_ok();
+            ok &= saved;
+            if saved {
+                crate::tools::settings::sync_runtime_settings(&st.cfg, &util::data_dir());
+            }
         }
         if u.todos {
             ok &= store::save(&file("todos.json"), &st.todos).is_ok();
@@ -2234,6 +2279,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        self.zoomer = None;
         self.tool_broker = None;
         self.tool_capture = None;
         self.screen_time();

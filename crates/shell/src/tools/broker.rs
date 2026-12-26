@@ -32,6 +32,11 @@ pub fn start(link: Link) -> BrokerHandle {
                     link.send(Msg::ToolPrepare { id, pid, reply: tx });
                     rx.recv_timeout(Duration::from_millis(1200)).unwrap_or_else(|_| CaptureMessage::CaptureFailed { id, reason: "Smooth yanıt vermedi".into() })
                 }
+                CaptureMessage::CaptureRenew { id } => {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    link.send(Msg::ToolRenew { id, pid: client_pid, reply: tx });
+                    rx.recv_timeout(Duration::from_millis(800)).unwrap_or_else(|_| CaptureMessage::CaptureFailed { id, reason: "Lease yenilenemedi".into() })
+                }
                 CaptureMessage::CaptureFinished { id } => {
                     link.send(Msg::ToolFinished { id, pid: client_pid });
                     CaptureMessage::CaptureReady { id }

@@ -82,13 +82,14 @@ pub enum Page {
     Search,
     Alerts,
     Keys,
+    Tools,
     Ai,
     Feeds,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 11] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 12] = [Page::General, Page::Look, Page::Bar, Page::Home, Page::Search, Page::Alerts, Page::Keys, Page::Tools, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,6 +117,9 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    /// Custom keyboard remapping rule source and destination.
+    KeySrc,
+    KeyDst,
 }
 
 #[derive(Clone, Debug, PartialEq)]

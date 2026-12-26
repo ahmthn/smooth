@@ -74,6 +74,12 @@ pub enum Msg {
         pid: u32,
         reply: std::sync::mpsc::SyncSender<ultrass_protocol::CaptureMessage>,
     },
+    /// Integrated tool process extends an active capture lease (e.g. scrolling capture).
+    ToolRenew {
+        id: u64,
+        pid: u32,
+        reply: std::sync::mpsc::SyncSender<ultrass_protocol::CaptureMessage>,
+    },
     /// Integrated tool process finished raw screen capture.
     ToolFinished {
         id: u64,

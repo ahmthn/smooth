@@ -866,6 +866,8 @@ impl App {
             return;
         }
         self.commit_field();
+        let pause_remap = matches!(f, Some(Field::KeySrc | Field::KeyDst));
+        smooth_platform::keys::set_remap_paused(pause_remap);
         self.st.field = f;
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
@@ -1248,16 +1250,14 @@ impl App {
                 use smooth_platform::keys::ToolHotkey;
                 use ultrass_protocol::ToolAction;
                 let action = match hk {
-                    ToolHotkey::Region => Some(ToolAction::Snip),
-                    ToolHotkey::Fullscreen => Some(ToolAction::Fullscreen),
-                    ToolHotkey::ActiveWindow(_) | ToolHotkey::ColorPicker | ToolHotkey::Scroll | ToolHotkey::Ocr => {
-                        // Phase 5 extends ToolAction with Ocr/Scroll/Window/ColorPicker; Dashboard fallback until then.
-                        Some(ToolAction::Dashboard)
-                    }
+                    ToolHotkey::Region => ToolAction::Snip,
+                    ToolHotkey::Fullscreen => ToolAction::Fullscreen,
+                    ToolHotkey::ActiveWindow(hwnd) => ToolAction::Window { hwnd },
+                    ToolHotkey::ColorPicker => ToolAction::ColorPicker,
+                    ToolHotkey::Scroll => ToolAction::Scroll,
+                    ToolHotkey::Ocr => ToolAction::Ocr,
                 };
-                if let Some(action) = action {
-                    crate::tools::launch::spawn(action);
-                }
+                crate::tools::launch::spawn(action);
             }
         }
     }

@@ -586,7 +586,9 @@ impl CaptureController {
                         return;
                     }
                     Some(SnipResult::Scroll(x, y, w, h)) => {
+                        let coordinator = self.coordinator.clone();
                         self.job = Some(jobs::spawn(move || {
+                            let _permit = coordinator.prepare()?;
                             unsafe {
                                 let _ = DwmFlush();
                             }

@@ -36,12 +36,16 @@ pub fn try_begin(slot: &mut Option<CaptureLease>, id: u64, pid: u32, now: Instan
     if slot.as_ref().is_some_and(|lease| now < lease.deadline) {
         return false;
     }
-    *slot = Some(CaptureLease {
-        id,
-        pid,
-        deadline: now + LEASE_DURATION,
-        watcher_cancel: None,
-    });
+    *slot = Some(CaptureLease { id, pid, deadline: now + LEASE_DURATION, watcher_cancel: None });
+    true
+}
+
+pub fn renew(slot: &mut Option<CaptureLease>, pid: u32, id: u64, now: Instant) -> bool {
+    let Some(lease) = slot else { return false };
+    if lease.pid != pid || lease.id != id || now >= lease.deadline {
+        return false;
+    }
+    lease.deadline = now + LEASE_DURATION;
     true
 }
 

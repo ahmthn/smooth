@@ -600,6 +600,20 @@ impl App {
                 }
             }
             Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::KeySrc | Field::KeyDst => {
+                let src = self.st.draft(Field::KeySrc).trim().to_string();
+                let dst = self.st.draft(Field::KeyDst).trim().to_string();
+                if smooth_platform::keys::hotkeys::parse_hotkey(&src).is_some() && smooth_platform::keys::hotkeys::parse_hotkey(&dst).is_some() {
+                    self.set(|c| {
+                        c.keyboard.mappings.push(smooth_core::tools_config::KeyMapRule { src, dst, enabled: true });
+                    });
+                    self.st.drafts.remove(&Field::KeySrc);
+                    self.st.drafts.remove(&Field::KeyDst);
+                    self.set_field(None);
+                } else {
+                    self.say(tr("Invalid key mapping"), tr("Example: <multiply> and <delete>"));
+                }
+            }
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -609,6 +623,7 @@ impl App {
         match f {
             Field::Name => self.set(|c| c.general.name = t),
             Field::Font => self.set(|c| c.look.font = t),
+            Field::KeySrc | Field::KeyDst => {}
             Field::Github => {
                 // A pasted address of the profile is fine too.
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();

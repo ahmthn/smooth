@@ -10,6 +10,13 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub enum ToolAction {
     Snip,
     Fullscreen,
+    Window {
+        #[serde(default)]
+        hwnd: isize,
+    },
+    Scroll,
+    Ocr,
+    ColorPicker,
     Editor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file: Option<PathBuf>,
@@ -19,13 +26,31 @@ pub enum ToolAction {
 
 impl ToolAction {
     pub fn is_capture(&self) -> bool {
-        matches!(self, Self::Snip | Self::Fullscreen)
+        matches!(
+            self,
+            Self::Snip
+                | Self::Fullscreen
+                | Self::Window { .. }
+                | Self::Scroll
+                | Self::Ocr
+                | Self::ColorPicker
+        )
     }
 
     pub fn cli_args(&self) -> Vec<String> {
         match self {
             Self::Snip => vec!["--tool".into(), "snip".into()],
             Self::Fullscreen => vec!["--tool".into(), "fullscreen".into()],
+            Self::Window { hwnd } if *hwnd != 0 => vec![
+                "--tool".into(),
+                "window".into(),
+                "--hwnd".into(),
+                hwnd.to_string(),
+            ],
+            Self::Window { .. } => vec!["--tool".into(), "window".into()],
+            Self::Scroll => vec!["--tool".into(), "scroll".into()],
+            Self::Ocr => vec!["--tool".into(), "ocr".into()],
+            Self::ColorPicker => vec!["--tool".into(), "color".into()],
             Self::Editor { file: Some(path) } => vec![
                 "--tool".into(),
                 "editor".into(),
@@ -39,32 +64,33 @@ impl ToolAction {
 
     pub fn parse_cli(args: &[String]) -> Result<Self, String> {
         let Some(first) = args.first().map(|s| s.as_str()) else {
-            return Err("missing tool action (expected: snip, fullscreen, editor, dashboard)".into());
+            return Err("missing tool action (expected: snip, fullscreen, window, scroll, ocr, color, editor, dashboard)".into());
         };
         match first {
-            "snip" => {
+            "snip" | "fullscreen" | "scroll" | "ocr" | "color" | "dashboard" => {
                 if args.len() > 1 {
-                    return Err(format!("unexpected extra argument for snip: {}", args[1]));
+                    return Err(format!("unexpected extra argument for {first}: {}", args[1]));
                 }
-                Ok(Self::Snip)
+                Ok(match first {
+                    "snip" => Self::Snip,
+                    "fullscreen" => Self::Fullscreen,
+                    "scroll" => Self::Scroll,
+                    "ocr" => Self::Ocr,
+                    "color" => Self::ColorPicker,
+                    _ => Self::Dashboard,
+                })
             }
-            "fullscreen" => {
-                if args.len() > 1 {
-                    return Err(format!(
-                        "unexpected extra argument for fullscreen: {}",
-                        args[1]
-                    ));
+            "window" => {
+                if args.len() == 1 {
+                    return Ok(Self::Window { hwnd: 0 });
                 }
-                Ok(Self::Fullscreen)
-            }
-            "dashboard" => {
-                if args.len() > 1 {
-                    return Err(format!(
-                        "unexpected extra argument for dashboard: {}",
-                        args[1]
-                    ));
+                if args.len() == 3 && args[1] == "--hwnd" {
+                    let hwnd = args[2]
+                        .parse::<isize>()
+                        .map_err(|_| format!("invalid --hwnd value: {}", args[2]))?;
+                    return Ok(Self::Window { hwnd });
                 }
-                Ok(Self::Dashboard)
+                Err("usage: smooth --tool window [--hwnd <id>]".into())
             }
             "editor" => {
                 if args.len() == 1 {
@@ -80,7 +106,7 @@ impl ToolAction {
                 Err("usage: smooth --tool editor [--file <path>]".into())
             }
             other => Err(format!(
-                "unknown tool action '{other}' (expected: snip, fullscreen, editor, dashboard)"
+                "unknown tool action '{other}' (expected: snip, fullscreen, window, scroll, ocr, color, editor, dashboard)"
             )),
         }
     }
@@ -118,6 +144,10 @@ impl ToolCommand {
         match action {
             ToolAction::Snip => Self::StartRegionSnip,
             ToolAction::Fullscreen => Self::CaptureFullscreen,
+            ToolAction::Window { hwnd } => Self::CaptureActiveWindow { target_hwnd: hwnd },
+            ToolAction::Scroll => Self::StartScrollingCapture,
+            ToolAction::Ocr => Self::StartOcrSnip,
+            ToolAction::ColorPicker => Self::OpenColorPicker,
             ToolAction::Editor { file } => Self::OpenEditor { file },
             ToolAction::Dashboard => Self::ShowDashboard,
         }
@@ -157,6 +187,9 @@ pub enum CaptureMessage {
     CaptureReady {
         id: u64,
     },
+    CaptureRenew {
+        id: u64,
+    },
     CaptureFinished {
         id: u64,
     },
@@ -186,10 +219,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_roundtrips_all_mvp_actions() {
+    fn cli_roundtrips_all_actions() {
         let cases = [
             ToolAction::Snip,
             ToolAction::Fullscreen,
+            ToolAction::Window { hwnd: 0 },
+            ToolAction::Window { hwnd: 123456 },
+            ToolAction::Scroll,
+            ToolAction::Ocr,
+            ToolAction::ColorPicker,
             ToolAction::Dashboard,
             ToolAction::Editor { file: None },
             ToolAction::Editor {
@@ -206,8 +244,13 @@ mod tests {
 
     #[test]
     fn capture_message_roundtrips() {
-        let prep = CaptureMessage::prepare(7, 1234);
-        let json = serde_json::to_string(&prep).unwrap();
-        assert_eq!(serde_json::from_str::<CaptureMessage>(&json).unwrap(), prep);
+        for msg in [
+            CaptureMessage::prepare(7, 1234),
+            CaptureMessage::CaptureRenew { id: 7 },
+            CaptureMessage::CaptureFinished { id: 7 },
+        ] {
+            let json = serde_json::to_string(&msg).unwrap();
+            assert_eq!(serde_json::from_str::<CaptureMessage>(&json).unwrap(), msg);
+        }
     }
 }

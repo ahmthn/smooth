@@ -24,14 +24,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 const IDLE_GRACE: Duration = Duration::from_secs(2);
 const PREPARE_TIMEOUT: Duration = Duration::from_millis(1500);
+const RENEW_INTERVAL: Duration = Duration::from_secs(2);
+const RENEW_TIMEOUT: Duration = Duration::from_millis(600);
 const FINISH_TIMEOUT: Duration = Duration::from_millis(400);
 
 static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Coordinates overlay hiding with Smooth Shell over its scoped named pipe.
-/// If Smooth Shell is not running, allows standalone CLI capture.
-/// If Smooth Shell IS running but fails or times out, aborts capture rather than
-/// capturing the Smooth bar.
+/// Spawns a lightweight 2s heartbeat while the permit is held (e.g. during scrolling capture)
+/// and sends `CaptureFinished` on drop.
 struct ShellCaptureCoordinator {
     shell_pipe: String,
     shell_expected: bool,
@@ -61,8 +62,30 @@ impl CaptureCoordinator for ShellCaptureCoordinator {
         let req = CaptureMessage::prepare(id, pid);
         match send_capture_message(&self.shell_pipe, &req, PREPARE_TIMEOUT) {
             Some(CaptureMessage::CaptureReady { id: ack }) if ack == id => {
+                let stop_hb = Arc::new(AtomicBool::new(false));
+                let stop_hb_bg = stop_hb.clone();
+                let hb_pipe = self.shell_pipe.clone();
+                std::thread::spawn(move || {
+                    let mut elapsed = Duration::ZERO;
+                    while !stop_hb_bg.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if stop_hb_bg.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        elapsed += Duration::from_millis(100);
+                        if elapsed >= RENEW_INTERVAL {
+                            elapsed = Duration::ZERO;
+                            let _ = send_capture_message(
+                                &hb_pipe,
+                                &CaptureMessage::CaptureRenew { id },
+                                RENEW_TIMEOUT,
+                            );
+                        }
+                    }
+                });
                 let pipe = self.shell_pipe.clone();
                 Ok(CapturePermit::with_cleanup(move || {
+                    stop_hb.store(true, Ordering::Relaxed);
                     let _ = send_capture_message(
                         &pipe,
                         &CaptureMessage::CaptureFinished { id },

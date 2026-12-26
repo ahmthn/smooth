@@ -104,9 +104,14 @@ fn items(st: &State, monitor: isize, m: &Menu) -> Vec<Option<Item>> {
         Menu::Tools => vec![
             i(g::PICTURE, tr("Capture region"), Act::Tool(ultrass_protocol::ToolAction::Snip)),
             i(g::WINDOW, tr("Capture full screen"), Act::Tool(ultrass_protocol::ToolAction::Fullscreen)),
+            i(g::APPS, tr("Capture active window"), Act::Tool(ultrass_protocol::ToolAction::Window { hwnd: 0 })),
+            i(g::DOWN, tr("Scrolling capture"), Act::Tool(ultrass_protocol::ToolAction::Scroll)),
+            None,
+            i(g::SEARCH, tr("Text capture (OCR)"), Act::Tool(ultrass_protocol::ToolAction::Ocr)),
+            i(g::PICKER, tr("Colour picker"), Act::Tool(ultrass_protocol::ToolAction::ColorPicker)),
             i(g::EDIT, tr("Image editor"), Act::Tool(ultrass_protocol::ToolAction::Editor { file: None })),
             None,
-            i(g::APPS, tr("UltraSS Dashboard"), Act::Tool(ultrass_protocol::ToolAction::Dashboard)),
+            i(g::SETTINGS, tr("UltraSS Dashboard"), Act::Tool(ultrass_protocol::ToolAction::Dashboard)),
         ],
         Menu::Power => vec![
             i(g::LOCK, tr("Lock"), Act::Session(Session::Lock)),

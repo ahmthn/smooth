@@ -1,5 +1,5 @@
 use super::action::ToolAction;
-use super::capture::{disconnect, expire_if_due, finish, try_begin, LEASE_DURATION};
+use super::capture::{disconnect, expire_if_due, finish, renew, try_begin, LEASE_DURATION};
 use std::time::{Duration, Instant};
 use ultrass_platform::{ipc, single_instance};
 
@@ -8,6 +8,19 @@ fn parse_tool_actions() {
     for (name, action) in [("snip", ToolAction::Snip), ("fullscreen", ToolAction::Fullscreen), ("dashboard", ToolAction::Dashboard), ("editor", ToolAction::Editor { file: None })] {
         assert_eq!(ToolAction::parse_cli(&[name.into()]), Ok(action));
     }
+}
+
+#[test]
+fn capture_tool_cli_round_trips() {
+    for (name, action) in [("ocr", ToolAction::Ocr), ("scroll", ToolAction::Scroll), ("color", ToolAction::ColorPicker), ("window", ToolAction::Window { hwnd: 0 })] {
+        assert_eq!(ToolAction::parse_cli(&[name.into()]).unwrap(), action);
+        assert_eq!(action.cli_args(), ["--tool", name]);
+    }
+    let args = ["window".into(), "--hwnd".into(), "123456".into()];
+    let action = ToolAction::parse_cli(&args).unwrap();
+    assert_eq!(action, ToolAction::Window { hwnd: 123456 });
+    assert_eq!(action.cli_args(), ["--tool", "window", "--hwnd", "123456"]);
+    assert!(ToolAction::parse_cli(&["window".into(), "--hwnd".into(), "bad".into()]).is_err());
 }
 
 #[test]
@@ -83,6 +96,41 @@ fn disconnect_recovers_active_lease() {
     assert!(disconnect(&mut slot, 100, 1));
     assert!(slot.is_none());
     assert!(try_begin(&mut slot, 2, 200, now));
+}
+
+#[test]
+fn renew_extends_matching_lease() {
+    let now = Instant::now();
+    let mut slot = None;
+    assert!(try_begin(&mut slot, 1, 100, now));
+    let tick = now + Duration::from_secs(2);
+    assert!(renew(&mut slot, 100, 1, tick));
+    assert_eq!(slot.as_ref().unwrap().deadline, tick + LEASE_DURATION);
+    assert!(!expire_if_due(&mut slot, now + LEASE_DURATION));
+    assert!(expire_if_due(&mut slot, tick + LEASE_DURATION));
+}
+
+#[test]
+fn renew_rejects_stale_pid_or_id() {
+    let now = Instant::now();
+    let mut slot = None;
+    assert!(!renew(&mut slot, 100, 1, now));
+    assert!(try_begin(&mut slot, 1, 100, now));
+    for (pid, id) in [(101, 1), (0, 1), (100, 2)] {
+        assert!(!renew(&mut slot, pid, id, now + Duration::from_secs(1)));
+    }
+    assert_eq!(slot.unwrap().deadline, now + LEASE_DURATION);
+}
+
+#[test]
+fn renew_rejects_expired_lease() {
+    let now = Instant::now();
+    let mut slot = None;
+    assert!(try_begin(&mut slot, 1, 100, now));
+    let deadline = now + LEASE_DURATION;
+    assert!(!renew(&mut slot, 100, 1, deadline));
+    assert!(!renew(&mut slot, 100, 1, deadline + Duration::from_millis(1)));
+    assert!(expire_if_due(&mut slot, deadline));
 }
 
 #[test]

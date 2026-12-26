@@ -2,6 +2,8 @@ pub mod action;
 pub mod broker;
 pub mod capture;
 pub mod launch;
+pub mod migration;
+pub mod settings;
 #[cfg(test)]
 mod tests;
 

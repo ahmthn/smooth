@@ -30,13 +30,15 @@ use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
 
 const HELP: &str = "smooth [option]
-  (nothing)     start, or open the settings of the running copy
-  --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
-  --tool <cmd>  run an integrated screen tool (snip, fullscreen, editor [--file <path>], dashboard)
-  --quit        end the running copy
-  --restore     bring the Windows taskbar back
-  --install     copy to your programs, with a shortcut
-  --uninstall   remove that copy
+  (nothing)                     start, or open the settings of the running copy
+  --try                         start beside the Windows taskbar: nothing is hidden, no keys are taken
+  --tool <cmd>                  run an integrated screen tool (snip, fullscreen, window, scroll, ocr, color, editor, dashboard)
+  --migrate-ultrass <mode>      hand off standalone UltraSS autostart (--dry-run or --apply)
+  --rollback-ultrass            restore backed-up standalone UltraSS autostart entry
+  --quit                        end the running copy
+  --restore                     bring the Windows taskbar back
+  --install                     copy to your programs, with a shortcut
+  --uninstall                   remove that copy
   --version";
 
 /// How long to wait for Explorer where there is nothing else to do.
@@ -46,7 +48,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
-    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--tool") {
+    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--tool" | "--migrate-ultrass" | "--rollback-ultrass") {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -60,6 +62,8 @@ fn main() {
     smooth_core::i18n::set_locale(util::system_look().lang);
     match first {
         "--tool" => std::process::exit(tools::run_cli(&args[1..])),
+        "--migrate-ultrass" => std::process::exit(tools::migration::run_migrate(&args[1..])),
+        "--rollback-ultrass" => std::process::exit(tools::migration::run_rollback()),
         "" | "--try" => run(first == "--try"),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {

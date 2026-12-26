@@ -26,6 +26,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
+        Page::Tools => (g::PICTURE, tr("Screen & tools")),
         Page::Ai => (g::BOLT, tr("AI limits")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
@@ -363,6 +364,104 @@ fn rows(l: &mut List, p: Page) {
                 }
             }
             l.note(tr("While a window that runs as administrator is in front, Windows keeps these keys to itself."));
+        }
+        Page::Tools => {
+            l.section(tr("Screen capture"));
+            l.toggle(tr("Enable screen tools"), tr("Capture region, full screen, scrolling, OCR and color picker"), cfg.capture.enabled, |c| c.capture.enabled ^= true);
+            l.toggle(tr("Copy captures to clipboard"), tr("Automatically offers screenshots in the pill"), cfg.capture.clipboard, |c| c.capture.clipboard ^= true);
+            l.toggle(tr("Autosave captures"), "", cfg.capture.autosave, |c| c.capture.autosave ^= true);
+            l.toggle(tr("Shutter sound"), "", cfg.capture.sound, |c| c.capture.sound ^= true);
+            l.toggle(tr("Region magnifier (M)"), "", cfg.capture.magnifier, |c| c.capture.magnifier ^= true);
+            let ocr_inter = cfg.capture.ocr_mode != "direct";
+            l.pick(
+                tr("OCR mode"),
+                "",
+                &[
+                    (tr("Select text"), ocr_inter, Rc::new(|c| c.capture.ocr_mode = "interactive".into())),
+                    (tr("Direct copy"), !ocr_inter, Rc::new(|c| c.capture.ocr_mode = "direct".into())),
+                ],
+            );
+            let sc = cfg.capture.scale.as_str();
+            l.pick(
+                tr("Sharpness"),
+                "",
+                &[
+                    ("1x", sc.starts_with("1x"), Rc::new(|c| c.capture.scale = "1x Orijinal".into())),
+                    ("2x", sc.starts_with("2x"), Rc::new(|c| c.capture.scale = "2x Keskin".into())),
+                    ("4x", sc.starts_with("4x"), Rc::new(|c| c.capture.scale = "4x Ultra Keskin (Zoomda Bulanıklaşmaz - Önerilen)".into())),
+                    ("8x", sc.starts_with("8x"), Rc::new(|c| c.capture.scale = "8x Ekstra Keskin (Küçük Yazılar İçin Maksimum)".into())),
+                ],
+            );
+            let fmt = cfg.capture.format.as_str();
+            l.pick(
+                tr("Format"),
+                "",
+                &[
+                    ("PNG", fmt.starts_with("PNG"), Rc::new(|c| c.capture.format = "PNG (Kayıpsız Deflate)".into())),
+                    ("JPG", fmt.starts_with("JPG") || fmt.starts_with("JPEG"), Rc::new(|c| c.capture.format = "JPEG (Küçük Boyut)".into())),
+                    ("TIFF", fmt.starts_with("TIFF"), Rc::new(|c| c.capture.format = "TIFF (Kayıpsız Baskı)".into())),
+                    ("PDF", fmt.starts_with("PDF"), Rc::new(|c| c.capture.format = "PDF (Belge)".into())),
+                ],
+            );
+            l.button(tr("UltraSS Dashboard"), tr("History, annotation editor and pinned previews"), tr("Open"), Act::Tool(ultrass_protocol::ToolAction::Dashboard));
+
+            l.section(tr("Capture hotkeys"));
+            l.toggle(&format!("{} ({})", tr("Capture region"), cfg.capture.hk_region), "", cfg.capture.hk_region_enabled, |c| c.capture.hk_region_enabled ^= true);
+            l.toggle(&format!("{} ({})", tr("Capture full screen"), cfg.capture.hk_full), "", cfg.capture.hk_full_enabled, |c| c.capture.hk_full_enabled ^= true);
+            l.toggle(&format!("{} ({})", tr("Capture active window"), cfg.capture.hk_window), "", cfg.capture.hk_window_enabled, |c| c.capture.hk_window_enabled ^= true);
+            l.toggle(&format!("{} ({})", tr("Scrolling capture"), cfg.capture.hk_scroll), "", cfg.capture.hk_scroll_enabled, |c| c.capture.hk_scroll_enabled ^= true);
+            l.toggle(&format!("{} ({})", tr("Text capture (OCR)"), cfg.capture.hk_ocr), "", cfg.capture.hk_ocr_enabled, |c| c.capture.hk_ocr_enabled ^= true);
+            l.toggle(&format!("{} ({})", tr("Colour picker"), cfg.capture.hk_color), "", cfg.capture.hk_color_enabled, |c| c.capture.hk_color_enabled ^= true);
+            let conflicts = smooth_platform::keys::hotkey_conflicts();
+            if !conflicts.is_empty() {
+                l.note(&format!("{}: {}", tr("Hotkey conflicts"), conflicts.join(", ")));
+            }
+
+            l.section(tr("Spotify controls"));
+            l.toggle(tr("Control Spotify with knob & hotkeys"), tr("Ctrl+Volume wheel, Ctrl+Alt+Arrows/Space, Alt+Num 4/5/6"), cfg.spotify.enabled, |c| c.spotify.enabled ^= true);
+            l.toggle(tr("Restore system volume"), tr("Undo accidental volume step when controlling Spotify"), cfg.spotify.restore_volume, |c| c.spotify.restore_volume ^= true);
+
+            l.section(tr("Screen zoom"));
+            l.toggle(tr("Shift + wheel zoom"), tr("Hardware-accelerated desktop zoom"), cfg.zoom.enabled, |c| c.zoom.enabled ^= true);
+            l.toggle(tr("Follow cursor"), "", cfg.zoom.follow_cursor, |c| c.zoom.follow_cursor ^= true);
+
+            l.section(tr("Keyboard remapping"));
+            l.toggle(tr("Enable key remapping"), "", cfg.keyboard.enabled, |c| c.keyboard.enabled ^= true);
+            for (i, rule) in cfg.keyboard.mappings.iter().enumerate() {
+                let title = format!("{} → {}", rule.src, rule.dst);
+                l.switch(
+                    &title,
+                    tr("Click to toggle"),
+                    rule.enabled,
+                    Act::Set(Rc::new(move |c| {
+                        if let Some(m) = c.keyboard.mappings.get_mut(i) {
+                            m.enabled ^= true;
+                        }
+                    })),
+                );
+                l.button(
+                    "",
+                    "",
+                    tr("Remove"),
+                    Act::Set(Rc::new(move |c| {
+                        if i < c.keyboard.mappings.len() {
+                            c.keyboard.mappings.remove(i);
+                        }
+                    })),
+                );
+            }
+            l.button(
+                tr("Add preset: Numpad * → Delete"),
+                "",
+                tr("Add"),
+                Act::Set(Rc::new(|c| {
+                    if !c.keyboard.mappings.iter().any(|m| m.src == "<multiply>" && m.dst == "<delete>") {
+                        c.keyboard.mappings.push(smooth_core::tools_config::KeyMapRule { src: "<multiply>".into(), dst: "<delete>".into(), enabled: true });
+                    }
+                })),
+            );
+            l.field(tr("Source key"), tr("Remapping pauses while typing here"), Field::KeySrc, "<multiply>");
+            l.field(tr("Target key"), tr("Press Enter to add the rule"), Field::KeyDst, "<delete>");
         }
         Page::Ai => {
             l.section(tr("Where the numbers come from"));
