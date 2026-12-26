@@ -543,11 +543,8 @@ impl Overlay {
             let r = px(s.rect, k);
             v.push((r.x as i32, r.y as i32, r.right() as i32, r.bottom() as i32, (views::radius(&s.what, s.rect.h) * k) as i32));
         }
-        if !self.kept_off {
-            let cw = (12.0 * k).round().max(10.0) as i32;
-            let ch = (if self.side == Side::Here { 44.0 } else { 12.0 } * k).round().max(10.0) as i32;
-            let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - ch } else { 0 };
-            v.push((self.m.w - cw, y, self.m.w, y + ch, 0));
+        if let Some((l, t, r, b)) = self.desktop_corner_px(st) {
+            v.push((l, t, r, b, 0));
         }
         if v != self.region {
             win::region(self.input, &v);
@@ -555,18 +552,20 @@ impl Overlay {
         }
     }
 
-    /// Whether `(x, y)` in interface units lies in the far-right "Show desktop" corner.
-    pub fn in_desktop_corner(&self, st: &State, x: f32, y: f32) -> bool {
+    /// The far-right "Show desktop" corner in physical client pixels `(left, top, right, bottom)`.
+    fn desktop_corner_px(&self, st: &State) -> Option<(i32, i32, i32, i32)> {
         if self.kept_off {
-            return false;
+            return None;
         }
-        let cw = 14.0;
-        let ch = if self.side == Side::Here { 48.0 } else { 14.0 };
-        let on_edge = match st.cfg.bar.edge {
-            Edge::Bottom => y >= self.ctx.h - ch,
-            Edge::Top => y <= ch,
-        };
-        x >= self.ctx.w - cw && on_edge
+        let k = self.scale;
+        let cw = (16.0 * k).round().max(14.0) as i32;
+        let ch = (if self.side == Side::Here { 48.0 } else { 16.0 } * k).round().max(14.0) as i32;
+        let y = if st.cfg.bar.edge == Edge::Bottom { self.m.h - ch } else { 0 };
+        Some((self.m.w - cw, y, self.m.w, y + ch))
+    }
+    /// Whether raw client pixel `(x, y)` lies in the far-right "Show desktop" corner.
+    pub fn in_desktop_corner_px(&self, st: &State, x: i32, y: i32) -> bool {
+        self.desktop_corner_px(st).is_some_and(|(l, t, r, b)| x >= l && x < r && y >= t && y < b)
     }
 
     /// The part between the middle of an island and the edge of the screen. It belongs to the island

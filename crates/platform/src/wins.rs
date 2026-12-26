@@ -522,13 +522,12 @@ pub fn watch(post: Post<Change>) {
 
 /// Minimise all windows, or restore them on the next click (Windows "Show desktop").
 pub fn toggle_desktop() {
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
-    let done = unsafe { CoCreateInstance::<_, IShellDispatch4>(&Shell, None, CLSCTX_ALL).and_then(|s| s.ToggleDesktop()).is_ok() };
-    if !done {
+    if crate::keys::toggle_desktop() {
+        return;
+    }
+    if let Some(tray) = crate::taskbar::explorer_bars().into_iter().next() {
         unsafe {
-            if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
-                let _ = PostMessageW(Some(tray), WM_COMMAND, WPARAM(419), LPARAM(0));
-            }
+            let _ = PostMessageW(Some(tray), WM_COMMAND, WPARAM(407), LPARAM(0));
         }
     }
 }
