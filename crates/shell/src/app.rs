@@ -1204,7 +1204,8 @@ impl App {
     pub fn take_over(&mut self) {
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
-        os::banner::set(on && self.st.cfg.alerts.hide_windows_banners);
+        let banner_on = on && self.st.cfg.alerts.hide_windows_banners;
+        os::banner::set(banner_on, banner_on.then(|| self.to.notes.clone()));
         keys::WIN.store(on && g.win_key, Relaxed);
         keys::ALT_TAB.store(on && g.alt_tab, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
@@ -1508,7 +1509,11 @@ impl App {
         }
         if self.panel_leave_paused() {
             self.panel_left_at = None;
-            self.later(Tick::PanelLeave, 150);
+            if !matches!(self.grab, crate::input::Grab::None) || self.taking.is_some() {
+                self.later(Tick::PanelLeave, 150);
+            } else {
+                self.cancel(Tick::PanelLeave);
+            }
             return;
         }
         if self.pointer_in_panel() {
@@ -2054,7 +2059,8 @@ impl App {
             self.later(Tick::Calendars, 0);
         }
         if was.alerts.hide_windows_banners != now.alerts.hide_windows_banners {
-            os::banner::set(!self.run.trial && now.alerts.hide_windows_banners);
+            let banner_on = !self.run.trial && now.alerts.hide_windows_banners;
+            os::banner::set(banner_on, banner_on.then(|| self.to.notes.clone()));
         }
         if was.alerts.agents != now.alerts.agents {
             self.after(Tick::Agents, 0);

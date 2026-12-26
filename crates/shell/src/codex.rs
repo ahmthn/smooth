@@ -10,19 +10,28 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CACHE_OK_SECS: u64 = 60;
-const CACHE_ERR_SECS: u64 = 30;
-const FORCE_MIN_SECS: u64 = 10;
+const CACHE_OK_SECS: u64 = 295;
+const ERR_BACKOFF_SECS: [u64; 3] = [120, 300, 600];
+const FORCE_MIN_SECS: u64 = 15;
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Cache {
     checked_at: Instant,
     ttl: u64,
+    err_streak: usize,
     last_ok: Option<Plan>,
+}
+
+struct SessionCache {
+    path: PathBuf,
+    len: u64,
+    modified: i64,
+    plan: Option<Plan>,
 }
 
 static IN_FLIGHT: Mutex<()> = Mutex::new(());
 static KEPT: Mutex<Option<Cache>> = Mutex::new(None);
+static SESSION_CACHE: Mutex<Option<SessionCache>> = Mutex::new(None);
 
 fn vendor_codex_exe(npm_root: &Path) -> Option<PathBuf> {
     let candidates = [
@@ -117,8 +126,18 @@ fn live_rpc(exe: &Path) -> Option<Plan> {
     result
 }
 
-fn age(p: &Path) -> Option<i64> {
-    Some(p.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64)
+fn meta(p: &Path) -> Option<(i64, u64)> {
+    let m = p.metadata().ok()?;
+    let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some((at, m.len()))
+}
+
+fn read_session_file(f: &Path, at: i64, len: u64) -> Option<Plan> {
+    let mut file = std::fs::File::open(f).ok()?;
+    file.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
+    let mut b = vec![];
+    file.read_to_end(&mut b).ok()?;
+    usage::codex(&String::from_utf8_lossy(&b), at)
 }
 
 fn from_sessions() -> Option<Plan> {
@@ -134,16 +153,28 @@ fn from_sessions() -> Option<Plan> {
         .take(2)
         .flat_map(|y| newest(&y).into_iter().take(2))
         .flat_map(|m| newest(&m).into_iter().take(4));
-    let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| Some((age(&f)?, f))).collect();
+    let mut files: Vec<_> = days.take(6).flat_map(|d| newest(&d)).filter_map(|f| {
+        let (at, len) = meta(&f)?;
+        Some((at, len, f))
+    }).collect();
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    files.iter().take(5).find_map(|(at, f)| {
-        let mut f = std::fs::File::open(f).ok()?;
-        let len = f.metadata().ok()?.len();
-        f.seek(SeekFrom::Start(len.saturating_sub(512 << 10))).ok()?;
-        let mut b = vec![];
-        f.read_to_end(&mut b).ok()?;
-        usage::codex(&String::from_utf8_lossy(&b), *at)
-    })
+    let (top_at, top_len, top_path) = files.first()?;
+    {
+        let cached = SESSION_CACHE.lock().unwrap();
+        if let Some(c) = cached.as_ref() {
+            if c.path == *top_path && c.len == *top_len && c.modified == *top_at {
+                return c.plan.clone();
+            }
+        }
+    }
+    let plan = files.iter().take(5).find_map(|(at, len, f)| read_session_file(f, *at, *len));
+    *SESSION_CACHE.lock().unwrap() = Some(SessionCache {
+        path: top_path.clone(),
+        len: *top_len,
+        modified: *top_at,
+        plan: plan.clone(),
+    });
+    plan
 }
 
 fn pick_newest(a: Option<Plan>, b: Option<Plan>) -> Option<Plan> {
@@ -155,10 +186,19 @@ fn pick_newest(a: Option<Plan>, b: Option<Plan>) -> Option<Plan> {
     }
 }
 
+/// Fast non-blocking check for whether live RPC cache is currently warm.
+pub fn is_cached(force: bool) -> bool {
+    let kept = KEPT.lock().unwrap();
+    kept.as_ref().is_some_and(|c| {
+        let limit = if force { FORCE_MIN_SECS.min(c.ttl) } else { c.ttl };
+        c.checked_at.elapsed().as_secs() < limit
+    })
+}
+
 /// Reads live Codex rate limits via `app-server` RPC, falling back to local session logs.
 pub fn read(force: bool) -> Option<Plan> {
     let _guard = IN_FLIGHT.lock().unwrap();
-    let prev = {
+    let (prev, err_streak) = {
         let kept = KEPT.lock().unwrap();
         if let Some(c) = kept.as_ref() {
             let elapsed = c.checked_at.elapsed().as_secs();
@@ -166,20 +206,44 @@ pub fn read(force: bool) -> Option<Plan> {
             if elapsed < limit {
                 return pick_newest(c.last_ok.clone(), from_sessions());
             }
-            c.last_ok.clone()
+            (c.last_ok.clone(), c.err_streak)
         } else {
-            None
+            (None, 0)
         }
     };
 
     let live = codex_exe().and_then(|exe| live_rpc(&exe));
-    let (ttl, last_ok, out) = match live {
-        Some(p) => (CACHE_OK_SECS, Some(p.clone()), Some(p)),
+    let (ttl, next_streak, last_ok, out) = match live {
+        Some(p) => (CACHE_OK_SECS, 0, Some(p.clone()), Some(p)),
         None => {
             let fallback = pick_newest(prev.clone(), from_sessions());
-            (CACHE_ERR_SECS, prev, fallback)
+            let backoff = ERR_BACKOFF_SECS[err_streak.min(ERR_BACKOFF_SECS.len() - 1)];
+            (backoff, err_streak.saturating_add(1), prev, fallback)
         }
     };
-    *KEPT.lock().unwrap() = Some(Cache { checked_at: Instant::now(), ttl, last_ok });
+    *KEPT.lock().unwrap() = Some(Cache { checked_at: Instant::now(), ttl, err_streak: next_streak, last_ok });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(seen: i64) -> Plan {
+        Plan { id: "codex".into(), name: "Codex".into(), maker: "Codex".into(), windows: vec![], seen, spare: 0 }
+    }
+
+    #[test]
+    fn pick_newest_chooses_fresher_plan() {
+        assert_eq!(pick_newest(Some(plan(100)), Some(plan(200))).unwrap().seen, 200);
+        assert_eq!(pick_newest(Some(plan(300)), Some(plan(200))).unwrap().seen, 300);
+        assert_eq!(pick_newest(None, Some(plan(50))).unwrap().seen, 50);
+    }
+
+    #[test]
+    fn error_backoff_steps_and_caps() {
+        assert_eq!(ERR_BACKOFF_SECS[0.min(ERR_BACKOFF_SECS.len() - 1)], 120);
+        assert_eq!(ERR_BACKOFF_SECS[1.min(ERR_BACKOFF_SECS.len() - 1)], 300);
+        assert_eq!(ERR_BACKOFF_SECS[5.min(ERR_BACKOFF_SECS.len() - 1)], 600);
+    }
 }

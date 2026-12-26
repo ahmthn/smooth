@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::ffi::CStr;
 use std::path::Path;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::*;
 use windows::UI::Notifications::Management::*;
 use windows::UI::Notifications::*;
@@ -90,37 +90,78 @@ fn ask(n: &UserNotification) -> Result<Note> {
     })
 }
 
+const IDLE_MS: u64 = 1500;
+const DENIED_MS: u64 = 10_000;
+const LATE_MS: u64 = 200;
+const LOOK_RETRY_1_MS: u64 = 100;
+const LOOK_RETRY_2_MS: u64 = 300;
+
 pub fn start(post: Post<Event>) -> Sender<Cmd> {
     let (tx, rx) = channel();
     crate::util::thread("notifications", move || {
         let Ok(l) = UserNotificationListener::Current() else { return post(Event::Denied) };
         let allowed = |s: Result<UserNotificationListenerAccessStatus>| s.is_ok_and(|s| s == UserNotificationListenerAccessStatus::Allowed);
-        if !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join())) {
+        let mut denied = !allowed(l.GetAccessStatus()) && !allowed(l.RequestAccessAsync().and_then(|a| a.join()));
+        if denied {
             post(Event::Denied);
         }
         let mut last: Vec<Note> = vec![];
         // What there was at the last look, words or not.
         let (mut looked, mut late): (Vec<u32>, u32) = (vec![], 0);
         let mut seen: Option<HashSet<u32>> = None;
+        let mut retries: Vec<Instant> = vec![];
         loop {
+            let wait = if denied {
+                Duration::from_millis(DENIED_MS)
+            } else if late > 0 {
+                Duration::from_millis(LATE_MS)
+            } else if let Some(&next) = retries.first() {
+                next.saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_millis(IDLE_MS)
+            };
             // The change event only works for packaged apps, so look every now and then.
-            // One look costs well under a millisecond when nothing changed.
-            match rx.recv_timeout(Duration::from_millis(450)) {
-                Ok(Cmd::Remove(id)) => {
+            // Banner suppression sends `Cmd::Look` immediately when a toast appears.
+            let mut from_look = false;
+            let mut handle = |cmd: Cmd| match cmd {
+                Cmd::Remove(id) => {
                     let _ = l.RemoveNotification(id);
                 }
-                Ok(Cmd::Clear) => {
+                Cmd::Clear => {
                     let _ = l.ClearNotifications();
                 }
-                Ok(Cmd::Look) | Err(RecvTimeoutError::Timeout) => {}
-                Err(_) => break,
+                Cmd::Look => {
+                    from_look = true;
+                }
+            };
+            match rx.recv_timeout(wait) {
+                Ok(cmd) => {
+                    handle(cmd);
+                    while let Ok(next) = rx.try_recv() {
+                        handle(next);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    if retries.first().is_some_and(|t| Instant::now() >= *t) {
+                        retries.remove(0);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
             if !allowed(l.GetAccessStatus()) {
+                denied = true;
+                retries.clear();
                 continue;
             }
+            denied = false;
             let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else { continue };
             let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
             if seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
+                if from_look && retries.is_empty() {
+                    let t = Instant::now();
+                    retries.push(t + Duration::from_millis(LOOK_RETRY_1_MS));
+                    retries.push(t + Duration::from_millis(LOOK_RETRY_2_MS));
+                }
                 continue;
             }
             let mut now = match read(&ids, &last) {
@@ -140,6 +181,13 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             // What was there before we started is not news.
             let new = seen.as_ref().map_or(vec![], |s| ids.difference(s).copied().collect());
             seen = Some(ids);
+            if !new.is_empty() || now != last {
+                retries.clear();
+            } else if from_look && retries.is_empty() {
+                let t = Instant::now();
+                retries.push(t + Duration::from_millis(LOOK_RETRY_1_MS));
+                retries.push(t + Duration::from_millis(LOOK_RETRY_2_MS));
+            }
             if now != last {
                 last = now.clone();
                 post(Event::All(now, new));

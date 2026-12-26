@@ -386,11 +386,15 @@ pub fn limits(link: &Link, cfg: &smooth_core::config::Ai, force: bool) {
     thread("limits", move || {
         let f = claude_file();
         let mut all: Vec<Plan> = std::fs::read_to_string(&f).ok().and_then(|t| usage::claude(&t, age(&f)?)).into_iter().collect();
-        let (codex_plan, agy_plan) = std::thread::scope(|s| {
-            let c = cfg.codex.then(|| s.spawn(move || crate::codex::read(force)));
-            let a = cfg.antigravity.then(|| s.spawn(move || antigravity(force)));
-            (c.and_then(|h| h.join().ok().flatten()), a.and_then(|h| h.join().ok().flatten()))
-        });
+        let (codex_plan, agy_plan) = if cfg.codex && cfg.antigravity && !crate::codex::is_cached(force) && !agy_is_cached(force) {
+            std::thread::scope(|s| {
+                let c = s.spawn(move || crate::codex::read(force));
+                let a = s.spawn(move || antigravity(force));
+                (c.join().ok().flatten(), a.join().ok().flatten())
+            })
+        } else {
+            (cfg.codex.then(|| crate::codex::read(force)).flatten(), cfg.antigravity.then(|| antigravity(force)).flatten())
+        };
         all.extend(codex_plan);
         all.extend(agy_plan);
         let files = t3_files();
@@ -448,31 +452,51 @@ fn agy_exe() -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| std::env::split_paths(&paths).map(|d| d.join("agy.exe")).find(|p| p.is_file()))
 }
 
+const AGY_OK_SECS: u64 = 295;
+const AGY_ERR_BACKOFF_SECS: [u64; 3] = [120, 300, 600];
+const AGY_FORCE_MIN_SECS: u64 = 15;
+
+struct AgyCache {
+    checked_at: Instant,
+    ttl: u64,
+    err_streak: usize,
+    plan: Option<Plan>,
+}
+
+static AGY_IN_FLIGHT: Mutex<()> = Mutex::new(());
+static AGY_KEPT: Mutex<Option<AgyCache>> = Mutex::new(None);
+
+fn agy_is_cached(force: bool) -> bool {
+    let kept = AGY_KEPT.lock().unwrap();
+    kept.as_ref().is_some_and(|c| {
+        let limit = if force { AGY_FORCE_MIN_SECS.min(c.ttl) } else { c.ttl };
+        c.checked_at.elapsed().as_secs() < limit
+    })
+}
+
 /// Antigravity quotas via the official `agy usage --json` CLI, cached for five minutes.
 fn antigravity(force: bool) -> Option<Plan> {
     use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const FORCE_MIN_SECS: u64 = 10;
     const TIMEOUT: Duration = Duration::from_secs(8);
-    static IN_FLIGHT: Mutex<()> = Mutex::new(());
-    static KEPT: Mutex<Option<(Instant, u64, Option<Plan>)>> = Mutex::new(None);
-    let _guard = IN_FLIGHT.lock().unwrap();
-    let prev = {
-        let kept = KEPT.lock().unwrap();
-        if let Some((at, ttl, plan)) = kept.as_ref() {
-            let limit = if force { FORCE_MIN_SECS.min(*ttl) } else { *ttl };
-            if at.elapsed().as_secs() < limit {
-                return plan.clone();
+    let _guard = AGY_IN_FLIGHT.lock().unwrap();
+    let (prev, err_streak) = {
+        let kept = AGY_KEPT.lock().unwrap();
+        if let Some(c) = kept.as_ref() {
+            let limit = if force { AGY_FORCE_MIN_SECS.min(c.ttl) } else { c.ttl };
+            if c.checked_at.elapsed().as_secs() < limit {
+                return c.plan.clone();
             }
-            plan.clone()
+            (c.plan.clone(), c.err_streak)
         } else {
-            None
+            (None, 0)
         }
     };
     let Some(exe) = agy_exe() else {
-        *KEPT.lock().unwrap() = Some((Instant::now(), 60, None));
+        let ttl = AGY_ERR_BACKOFF_SECS[err_streak.min(AGY_ERR_BACKOFF_SECS.len() - 1)];
+        *AGY_KEPT.lock().unwrap() = Some(AgyCache { checked_at: Instant::now(), ttl, err_streak: err_streak.saturating_add(1), plan: None });
         return None;
     };
     let fresh = Command::new(&exe)
@@ -502,11 +526,11 @@ fn antigravity(force: bool) -> Option<Plan> {
             };
             ok.then_some(out?).and_then(|b| usage::antigravity(&String::from_utf8_lossy(&b), os::util::now()))
         });
-    let (ttl, result) = match fresh {
-        Some(p) => (290, Some(p)),
-        None => (60, prev),
+    let (ttl, next_streak, result) = match fresh {
+        Some(p) => (AGY_OK_SECS, 0, Some(p)),
+        None => (AGY_ERR_BACKOFF_SECS[err_streak.min(AGY_ERR_BACKOFF_SECS.len() - 1)], err_streak.saturating_add(1), prev),
     };
-    *KEPT.lock().unwrap() = Some((Instant::now(), ttl, result.clone()));
+    *AGY_KEPT.lock().unwrap() = Some(AgyCache { checked_at: Instant::now(), ttl, err_streak: next_streak, plan: result.clone() });
     result
 }
 

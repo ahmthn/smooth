@@ -339,7 +339,9 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
             status(&mut net);
             let on = |k| radio(k).map(|r| r.State().is_ok_and(|s| s == RadioState::On));
             (net.wifi, net.bluetooth) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth));
-            net.hotspot = hotspot_state(net.hotspot);
+            if !read_scan {
+                net.hotspot = hotspot_state(net.hotspot);
+            }
             if scan || read_scan {
                 if let Some(w) = Wlan::open() {
                     if scan {
@@ -351,7 +353,9 @@ pub fn start(post: Post<Net>) -> Sender<Cmd> {
                         Err(e) => net.blocked = e == ERROR_ACCESS_DENIED.0,
                     }
                 }
-                net.devices = if net.bluetooth == Some(true) { paired() } else { vec![] };
+                if scan {
+                    net.devices = if net.bluetooth == Some(true) { paired() } else { vec![] };
+                }
             }
             if last.as_ref() != Some(&net) {
                 last = Some(net.clone());

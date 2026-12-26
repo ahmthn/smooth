@@ -286,6 +286,7 @@ impl App {
                 } else {
                     self.st.wifi_ask = None;
                     let _ = self.to.net.send(net::Cmd::Connect(ssid, None));
+                    self.check_panel_hover();
                 }
             }
             Act::Disconnect => {
@@ -554,6 +555,7 @@ impl App {
                 clear(self);
                 self.set_field(None);
                 self.dirty |= topic::VIEW;
+                self.check_panel_hover();
             }
             Field::Town => {
                 if let Some(t) = self.st.towns.first().cloned() {
@@ -616,6 +618,7 @@ impl App {
     pub fn picked(&mut self, p: Option<(smooth_core::color::Color, i32, i32, bool)>) {
         self.shown.picker = None;
         self.dirty |= topic::VIEW;
+        self.check_panel_hover();
         let Some((c, x, y, taken)) = p else { return };
         let hex = c.hex();
         if taken {

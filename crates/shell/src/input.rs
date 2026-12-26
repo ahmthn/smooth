@@ -725,6 +725,8 @@ impl App {
         self.panel_typed = !self.st.draft(f).trim().is_empty();
         if self.panel_typed {
             self.cancel(Tick::PanelLeave);
+        } else {
+            self.check_panel_hover();
         }
         match f {
             Field::Search => {
