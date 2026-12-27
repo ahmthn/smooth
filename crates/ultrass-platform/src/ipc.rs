@@ -13,15 +13,56 @@ use std::time::{Duration, Instant};
 use ultrass_protocol::{CaptureMessage, ToolCommand, ToolResponse};
 use ultrass_storage::data_root;
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{GetLastError, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{GetLastError, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_SEM_TIMEOUT, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX};
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, WaitNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject, INFINITE};
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LINE: usize = 64 * 1024;
+
+/// One-shot shutdown shared by the listener, its workers and the owner.
+#[derive(Clone)]
+pub struct PipeStop(Arc<PipeStopInner>);
+
+struct PipeStopInner {
+    stopped: AtomicBool,
+    event: OwnedHandle,
+}
+
+impl PipeStop {
+    pub fn new() -> Self {
+        let event = unsafe { CreateEventW(None, true, false, None) }
+            .expect("failed to create pipe stop event");
+        Self(Arc::new(PipeStopInner {
+            stopped: AtomicBool::new(false),
+            event: unsafe { OwnedHandle::from_raw_handle(event.0) },
+        }))
+    }
+
+    pub fn signal(&self) {
+        self.0.stopped.store(true, Ordering::Release);
+        unsafe {
+            let _ = SetEvent(self.raw_event());
+        }
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.0.stopped.load(Ordering::Acquire)
+    }
+
+    fn raw_event(&self) -> HANDLE {
+        HANDLE(self.0.event.as_raw_handle())
+    }
+}
+
+impl Default for PipeStop {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 struct Pipe(OwnedHandle);
 
@@ -44,7 +85,7 @@ impl Pipe {
         }
     }
 
-    fn connect(&self, stop: &AtomicBool) -> bool {
+    fn connect(&self, stop: &PipeStop) -> bool {
         let Some(op) = Operation::new(Vec::new()) else { return false };
         let result = unsafe { ConnectNamedPipe(self.raw(), Some(op.ov.get())) };
         if result.as_ref().is_err_and(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult()) {
@@ -91,26 +132,25 @@ impl Pipe {
 }
 
 enum Wait<'a> {
-    Accept(&'a AtomicBool),
+    Accept(&'a PipeStop),
     Until(Instant),
 }
 
 impl Wait<'_> {
     fn signaled(&self, event: HANDLE) -> bool {
-        loop {
-            let ms = match self {
-                Self::Accept(stop) if stop.load(Ordering::Relaxed) => return false,
-                Self::Accept(_) => 100,
-                Self::Until(deadline) => {
-                    let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
-                    left.as_millis().clamp(1, (INFINITE - 1) as u128) as u32
+        match self {
+            Self::Accept(stop) => unsafe {
+                WaitForMultipleObjects(&[event, stop.raw_event()], false, INFINITE) == WAIT_OBJECT_0
+            },
+            Self::Until(deadline) => loop {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false };
+                let ms = left.as_millis().clamp(1, (INFINITE - 1) as u128) as u32;
+                match unsafe { WaitForSingleObject(event, ms) } {
+                    WAIT_OBJECT_0 => return true,
+                    WAIT_TIMEOUT => continue,
+                    _ => return false,
                 }
-            };
-            match unsafe { WaitForSingleObject(event, ms) } {
-                WAIT_OBJECT_0 => return true,
-                WAIT_TIMEOUT => continue,
-                _ => return false,
-            }
+            },
         }
     }
 }
@@ -201,7 +241,7 @@ pub fn pipe_exists(pipe_name: &str) -> bool {
         if WaitNamedPipeW(&wide, 10).as_bool() {
             return true;
         }
-        GetLastError() == ERROR_PIPE_BUSY
+        matches!(GetLastError(), ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT)
     }
 }
 
@@ -236,7 +276,24 @@ pub fn send_tool_command(pipe_name: &str, cmd: &ToolCommand, timeout: Duration) 
 }
 
 pub fn try_send_tool_command_once(pipe_name: &str, cmd: &ToolCommand) -> bool {
-    send_json_request::<ToolCommand, ToolResponse>(pipe_name, cmd, Duration::from_millis(80)).is_some()
+    let wide = HSTRING::from(pipe_name);
+    let connect_deadline = Instant::now() + Duration::from_millis(80);
+    let pipe = loop {
+        match Pipe::client(&wide) {
+            Ok(pipe) => break pipe,
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return false,
+            Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                let ms = connect_deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
+                // Zero asks Windows to use the server's default timeout.
+                if ms == 0 || !unsafe { WaitNamedPipeW(&wide, ms) }.as_bool() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    };
+    let deadline = Instant::now() + Duration::from_millis(200);
+    pipe.write_line(cmd, deadline).is_some() && pipe.read_line::<ToolResponse>(deadline).is_some()
 }
 
 pub fn send_capture_message(pipe_name: &str, msg: &CaptureMessage, timeout: Duration) -> Option<CaptureMessage> {
@@ -245,19 +302,21 @@ pub fn send_capture_message(pipe_name: &str, msg: &CaptureMessage, timeout: Dura
 
 /// Runs a JSON-line Named Pipe server with per-connection worker threads so one slow
 /// client cannot stall other requests. Stops when `stop` is set or `on_msg` returns `keep_running = false`.
-pub fn serve_json_pipe<Req, Res, F>(pipe_name: String, stop: Arc<AtomicBool>, on_msg: Arc<F>)
+pub fn serve_json_pipe<Req, Res, F>(pipe_name: String, stop: PipeStop, on_msg: Arc<F>)
 where
     Req: DeserializeOwned + Send + 'static,
     Res: Serialize + Send + 'static,
     F: Fn(Req, u32) -> (Res, bool) + Send + Sync + 'static,
 {
     let wide = HSTRING::from(pipe_name.as_str());
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.is_stopped() {
         let Some(pipe) = Pipe::server(&wide) else {
-            std::thread::sleep(Duration::from_millis(60));
+            if unsafe { WaitForSingleObject(stop.raw_event(), 60) } != WAIT_TIMEOUT {
+                break;
+            }
             continue;
         };
-        if !pipe.connect(&stop) || stop.load(Ordering::Relaxed) {
+        if !pipe.connect(&stop) || stop.is_stopped() {
             continue;
         }
         let stop = stop.clone();
@@ -270,7 +329,7 @@ where
             let Some(req) = pipe.read_line::<Req>(Instant::now() + WORKER_TIMEOUT) else { return };
             let (resp, keep_running) = handler(req, client_pid);
             if !keep_running {
-                stop.store(true, Ordering::Relaxed);
+                stop.signal();
             }
             let deadline = Instant::now() + WORKER_TIMEOUT;
             if pipe.write_line(&resp, deadline).is_some() {
@@ -314,10 +373,49 @@ mod tests {
     }
 
     #[test]
+    fn missing_tool_pipe_returns_immediately() {
+        let name = format!(r"\\.\pipe\smooth_ipc_test_{}_missing", std::process::id());
+        let start = Instant::now();
+        assert!(!try_send_tool_command_once(&name, &ToolCommand::Ping));
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(25), "elapsed {elapsed:?}");
+    }
+
+    #[test]
+    fn signal_stops_idle_listener_without_poke() {
+        let name = format!(r"\\.\pipe\smooth_ipc_test_{}_idle", std::process::id());
+        let wide = HSTRING::from(name.as_str());
+        let stop = PipeStop::new();
+        let stopping = stop.clone();
+        let (done, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            serve_json_pipe(name, stopping, Arc::new(|n: u32, _| (n, true)));
+            done.send(()).unwrap();
+        });
+
+        // Wait for a pending accept without opening a client connection.
+        let ready_by = Instant::now() + WORKER_TIMEOUT;
+        while !unsafe { WaitNamedPipeW(&wide, 10) }.as_bool() {
+            if Instant::now() >= ready_by {
+                stop.signal();
+                panic!("listener did not become ready");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let limit = Duration::from_millis(500);
+        let start = Instant::now();
+        stop.signal();
+        rx.recv_timeout(limit).expect("listener did not stop");
+        worker.join().unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < limit, "elapsed {elapsed:?}");
+    }
+
+    #[test]
     fn stalled_server_cannot_block_request() {
         let (name, server) = test_pipe("silent_server");
         let (release, wait) = std::sync::mpsc::channel::<()>();
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = PipeStop::new();
         let stopping = stop.clone();
         let worker = std::thread::spawn(move || {
             assert!(server.connect(&stopping));
@@ -327,7 +425,7 @@ mod tests {
         let start = Instant::now();
         let reply = send_json_request::<_, u32>(&name, &42, BUDGET);
         let elapsed = start.elapsed();
-        stop.store(true, Ordering::Relaxed);
+        stop.signal();
         drop(release);
         worker.join().unwrap();
         assert!(reply.is_none());
@@ -339,7 +437,7 @@ mod tests {
         for write in [false, true] {
             let (name, server) = test_pipe(if write { "blocked_write" } else { "blocked_read" });
             let _client = Pipe::client(&HSTRING::from(name.as_str())).unwrap();
-            assert!(server.connect(&AtomicBool::new(false)));
+            assert!(server.connect(&PipeStop::new()));
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 let payload = "x".repeat(MAX_LINE - 3);
@@ -361,16 +459,18 @@ mod tests {
     #[test]
     fn overlapped_request_round_trip() {
         let name = format!(r"\\.\pipe\smooth_ipc_test_{}_roundtrip", std::process::id());
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = PipeStop::new();
         let server_name = name.clone();
         let stopping = stop.clone();
+        let (done, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             serve_json_pipe(server_name, stopping, Arc::new(|n: u32, pid| ((n + 1, pid), false)));
+            done.send(()).unwrap();
         });
         let reply = send_json_request::<_, (u32, u32)>(&name, &41, WORKER_TIMEOUT);
-        stop.store(true, Ordering::Relaxed);
-        poke_pipe(&name);
-        worker.join().unwrap();
         assert_eq!(reply, Some((42, std::process::id())));
+        assert!(stop.is_stopped());
+        rx.recv_timeout(WORKER_TIMEOUT).expect("handler did not stop listener");
+        worker.join().unwrap();
     }
 }

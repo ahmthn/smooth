@@ -1,27 +1,24 @@
 use crate::jobs::{Link, Msg};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 use ultrass_platform::ipc;
 use ultrass_protocol::CaptureMessage;
 
 pub struct BrokerHandle {
-    stop: Arc<AtomicBool>,
-    pipe_name: String,
+    stop: ipc::PipeStop,
 }
 
 impl Drop for BrokerHandle {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        ipc::poke_pipe(&self.pipe_name);
+        self.stop.signal();
     }
 }
 
 pub fn start(link: Link) -> BrokerHandle {
     ultrass_storage::set_data_root(smooth_platform::util::data_dir());
     let pipe_name = ipc::tool_shell_pipe_name();
-    let stop = Arc::new(AtomicBool::new(false));
-    let handle = BrokerHandle { stop: stop.clone(), pipe_name: pipe_name.clone() };
+    let stop = ipc::PipeStop::new();
+    let handle = BrokerHandle { stop: stop.clone() };
 
     std::thread::spawn(move || {
         let handler = Arc::new(move |message: CaptureMessage, client_pid: u32| {
@@ -44,6 +41,14 @@ pub fn start(link: Link) -> BrokerHandle {
                 CaptureMessage::SettingsChanged => {
                     link.send(Msg::ToolSettingsChanged);
                     CaptureMessage::CaptureReady { id: 0 }
+                }
+                CaptureMessage::Notify { id, title, detail, kind, duration_ms } => {
+                    link.send(Msg::ToolNotify { id, title, detail, kind, duration_ms });
+                    CaptureMessage::CaptureReady { id }
+                }
+                CaptureMessage::ClearToast { id } => {
+                    link.send(Msg::ToolClearToast { id });
+                    CaptureMessage::CaptureReady { id }
                 }
                 _ => CaptureMessage::CaptureFailed { id: 0, reason: "Unsupported message".into() },
             };

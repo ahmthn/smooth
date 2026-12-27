@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CACHE_OK_SECS: u64 = 295;
+const SESSION_SCAN_MIN_SECS: u64 = 120;
 const ERR_BACKOFF_SECS: [u64; 3] = [120, 300, 600];
 const FORCE_MIN_SECS: u64 = 15;
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,6 +24,7 @@ struct Cache {
 }
 
 struct SessionCache {
+    checked_at: Instant,
     path: PathBuf,
     len: u64,
     modified: i64,
@@ -140,7 +142,37 @@ fn read_session_file(f: &Path, at: i64, len: u64) -> Option<Plan> {
     usage::codex(&String::from_utf8_lossy(&b), at)
 }
 
-fn from_sessions() -> Option<Plan> {
+fn try_fast_session_cache(force: bool) -> Option<Option<Plan>> {
+    if force {
+        return None;
+    }
+    let snapshot = {
+        let cached = SESSION_CACHE.lock().unwrap();
+        let c = cached.as_ref()?;
+        if c.checked_at.elapsed().as_secs() >= SESSION_SCAN_MIN_SECS {
+            return None;
+        }
+        (c.path.clone(), c.len, c.modified, c.plan.clone())
+    };
+    let (path, len, modified, plan) = snapshot;
+    let (at, cur_len) = meta(&path)?;
+    if at == modified && cur_len == len {
+        return Some(plan);
+    }
+    let updated = read_session_file(&path, at, cur_len);
+    let mut cached = SESSION_CACHE.lock().unwrap();
+    if let Some(c) = cached.as_mut().filter(|c| c.path == path) {
+        c.len = cur_len;
+        c.modified = at;
+        c.plan = updated.clone();
+    }
+    Some(updated)
+}
+
+fn from_sessions(force: bool) -> Option<Plan> {
+    if let Some(hit) = try_fast_session_cache(force) {
+        return hit;
+    }
     let root = PathBuf::from(std::env::var_os("USERPROFILE")?).join(r".codex\sessions");
     let newest = |p: &PathBuf| {
         let mut v: Vec<PathBuf> = std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| e.path()).collect();
@@ -160,15 +192,17 @@ fn from_sessions() -> Option<Plan> {
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
     let (top_at, top_len, top_path) = files.first()?;
     {
-        let cached = SESSION_CACHE.lock().unwrap();
-        if let Some(c) = cached.as_ref() {
+        let mut cached = SESSION_CACHE.lock().unwrap();
+        if let Some(c) = cached.as_mut() {
             if c.path == *top_path && c.len == *top_len && c.modified == *top_at {
+                c.checked_at = Instant::now();
                 return c.plan.clone();
             }
         }
     }
     let plan = files.iter().take(5).find_map(|(at, len, f)| read_session_file(f, *at, *len));
     *SESSION_CACHE.lock().unwrap() = Some(SessionCache {
+        checked_at: Instant::now(),
         path: top_path.clone(),
         len: *top_len,
         modified: *top_at,
@@ -204,7 +238,7 @@ pub fn read(force: bool) -> Option<Plan> {
             let elapsed = c.checked_at.elapsed().as_secs();
             let limit = if force { FORCE_MIN_SECS.min(c.ttl) } else { c.ttl };
             if elapsed < limit {
-                return pick_newest(c.last_ok.clone(), from_sessions());
+                return pick_newest(c.last_ok.clone(), from_sessions(false));
             }
             (c.last_ok.clone(), c.err_streak)
         } else {
@@ -216,7 +250,7 @@ pub fn read(force: bool) -> Option<Plan> {
     let (ttl, next_streak, last_ok, out) = match live {
         Some(p) => (CACHE_OK_SECS, 0, Some(p.clone()), Some(p)),
         None => {
-            let fallback = pick_newest(prev.clone(), from_sessions());
+            let fallback = pick_newest(prev.clone(), from_sessions(force));
             let backoff = ERR_BACKOFF_SECS[err_streak.min(ERR_BACKOFF_SECS.len() - 1)];
             (backoff, err_streak.saturating_add(1), prev, fallback)
         }
@@ -245,5 +279,27 @@ mod tests {
         assert_eq!(ERR_BACKOFF_SECS[0.min(ERR_BACKOFF_SECS.len() - 1)], 120);
         assert_eq!(ERR_BACKOFF_SECS[1.min(ERR_BACKOFF_SECS.len() - 1)], 300);
         assert_eq!(ERR_BACKOFF_SECS[5.min(ERR_BACKOFF_SECS.len() - 1)], 600);
+    }
+
+    #[test]
+    fn session_cache_fast_path_respects_force_and_cooldown() {
+        let dir = std::env::temp_dir().join(format!("smooth_codex_cache_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("session.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        let (at, len) = meta(&file).unwrap();
+        *SESSION_CACHE.lock().unwrap() = Some(SessionCache {
+            checked_at: Instant::now(),
+            path: file.clone(),
+            len,
+            modified: at,
+            plan: Some(plan(777)),
+        });
+
+        assert_eq!(try_fast_session_cache(false).flatten().unwrap().seen, 777);
+        assert!(try_fast_session_cache(true).is_none());
+
+        *SESSION_CACHE.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,9 +4,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::size_of;
 use std::sync::Once;
-use ultrass_imaging::superres::bgra_to_cf_dib;
+use ultrass_imaging::superres::{cf_dib_byte_len, write_bgra_to_cf_dib};
 use ultrass_imaging::BgraImage;
-use ultrass_platform::clipboard::copy_dib;
+use ultrass_platform::clipboard::copy_dib_with;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
@@ -128,8 +128,8 @@ unsafe extern "system" fn pin_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     1 => {
                         PIN_MAP.with_borrow(|map| {
                             if let Some(st) = map.get(&key) {
-                                let dib = bgra_to_cf_dib(&st.image);
-                                let _ = copy_dib(&dib);
+                                let len = cf_dib_byte_len(st.image.width, st.image.height);
+                                let _ = copy_dib_with(len, |dst| write_bgra_to_cf_dib(&st.image, dst));
                             }
                         });
                     }

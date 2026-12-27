@@ -76,6 +76,16 @@ pub unsafe fn text_in(g: HGLOBAL) -> Option<String> {
 fn bytes(format: u32) -> Option<Vec<u8>> {
     unsafe { copy(HGLOBAL(GetClipboardData(format).ok()?.0)) }
 }
+unsafe fn with_bytes<T>(format: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    let g = HGLOBAL(GetClipboardData(format).ok()?.0);
+    let p = GlobalLock(g) as *const u8;
+    if p.is_null() {
+        return None;
+    }
+    let out = f(std::slice::from_raw_parts(p, GlobalSize(g)));
+    let _ = GlobalUnlock(g);
+    out
+}
 unsafe fn copy(g: HGLOBAL) -> Option<Vec<u8>> {
     unsafe {
         let p = GlobalLock(g) as *const u8;
@@ -158,7 +168,7 @@ fn read_content() -> Option<Clip> {
             return Some(Clip::Png(b));
         }
         if has(CF_DIB.0 as u32) {
-            return decode_dib(&bytes(CF_DIB.0 as u32)?).map(Clip::Image);
+            return with_bytes(CF_DIB.0 as u32, decode_dib).map(Clip::Image);
         }
         None
     }
@@ -193,10 +203,40 @@ pub(crate) fn decode_dib(b: &[u8]) -> Option<Pixels> {
         }
         let colors = if h.biBitCount == 8 && h.biClrUsed == 0 { 256 } else { h.biClrUsed };
         let masks = if h.biCompression == BI_BITFIELDS.0 && h.biSize == 40 { 12 } else { 0 };
-        let start = h.biSize as usize + masks + colors as usize * 4;
-        let stride = (w as usize * h.biBitCount as usize).div_ceil(32) * 4;
-        if b.len() < start + stride * rows as usize {
+        let start = (h.biSize as usize).checked_add(masks)?.checked_add(colors as usize * 4)?;
+        let stride = (w as usize).checked_mul(h.biBitCount as usize)?.div_ceil(32).checked_mul(4)?;
+        let pixel_bytes = stride.checked_mul(rows as usize)?;
+        if b.len() < start.checked_add(pixel_bytes)? {
             return None;
+        }
+        // Fast direct decode for standard uncompressed 24/32-bit BI_RGB DIBs without GDI HBITMAP roundtrip.
+        if h.biCompression == BI_RGB.0 && matches!(h.biBitCount, 24 | 32) {
+            let w_usize = w as usize;
+            let h_usize = rows as usize;
+            let top_down = h.biHeight < 0;
+            let mut bgra = vec![0u8; w_usize.checked_mul(h_usize)?.checked_mul(4)?];
+            let src = &b[start..start + pixel_bytes];
+            for y in 0..h_usize {
+                let src_y = if top_down { y } else { h_usize - 1 - y };
+                let srow = &src[src_y * stride..src_y * stride + stride];
+                let drow = &mut bgra[y * w_usize * 4..(y + 1) * w_usize * 4];
+                if h.biBitCount == 24 {
+                    for x in 0..w_usize {
+                        let s = x * 3;
+                        let d = x * 4;
+                        drow[d] = srow[s];
+                        drow[d + 1] = srow[s + 1];
+                        drow[d + 2] = srow[s + 2];
+                        drow[d + 3] = 255;
+                    }
+                } else {
+                    drow.copy_from_slice(&srow[..w_usize * 4]);
+                    for px in drow.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+            }
+            return Some(Pixels { w: w as u32, h: rows, bgra });
         }
         let dc = GetDC(None);
         // V4/V5 headers contain masks beyond the first 40 bytes. Pass the full header.
@@ -271,5 +311,52 @@ mod tests {
         let want = [[255, 255, 255, 255], [127, 127, 255, 255], [255, 0, 0, 255]];
         assert_eq!((back.w, back.h), (3, 2));
         assert_eq!(back.bgra, want.into_iter().chain([[0, 0, 0, 255]; 3]).flatten().collect::<Vec<u8>>());
+    }
+
+    fn make_24bit_dib(w: i32, h: i32, rows_bgr: &[&[[u8; 3]]]) -> Vec<u8> {
+        let stride = (w as usize * 3 + 3) & !3;
+        let hdr = BITMAPINFOHEADER {
+            biSize: 40,
+            biWidth: w,
+            biHeight: h,
+            biPlanes: 1,
+            biBitCount: 24,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        };
+        let mut out = vec![0u8; 40 + stride * rows_bgr.len()];
+        out[..40].copy_from_slice(unsafe { std::slice::from_raw_parts(&hdr as *const _ as *const u8, 40) });
+        for (y, row) in rows_bgr.iter().enumerate() {
+            let dst = &mut out[40 + y * stride..40 + (y + 1) * stride];
+            for (x, px) in row.iter().enumerate() {
+                dst[x * 3..x * 3 + 3].copy_from_slice(px);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decode_dib_24bit_bottom_up_and_top_down_with_padding() {
+        let r0 = [[10, 20, 30], [40, 50, 60], [70, 80, 90]];
+        let r1 = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+        // Bottom-up: row 0 in DIB is bottom row (r1), row 1 in DIB is top row (r0).
+        let dib_bu = make_24bit_dib(3, 2, &[&r1, &r0]);
+        let p_bu = decode_dib(&dib_bu).unwrap();
+        assert_eq!((p_bu.w, p_bu.h), (3, 2));
+        assert_eq!(
+            p_bu.bgra,
+            vec![
+                10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255,
+                1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255,
+            ]
+        );
+
+        // Top-down: negative biHeight, row 0 in DIB is top row (r0).
+        let dib_td = make_24bit_dib(3, -2, &[&r0, &r1]);
+        let p_td = decode_dib(&dib_td).unwrap();
+        assert_eq!(p_td.bgra, p_bu.bgra);
+
+        // Truncated buffer must be rejected.
+        assert!(decode_dib(&dib_bu[..dib_bu.len() - 1]).is_none());
     }
 }

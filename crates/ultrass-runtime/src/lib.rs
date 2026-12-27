@@ -6,14 +6,14 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use ultrass_platform::ipc::{
-    pipe_exists, poke_pipe, send_capture_message, send_tool_command, serve_json_pipe,
-    tool_shell_pipe_name, tool_ui_pipe_name,
+    pipe_exists, send_capture_message, send_tool_command, serve_json_pipe, tool_shell_pipe_name,
+    tool_ui_pipe_name, PipeStop,
 };
 use ultrass_platform::single_instance::{CaptureGuard, ToolInstanceGuard};
-use ultrass_protocol::{CaptureMessage, ToolAction, ToolCommand, ToolResponse};
+use ultrass_protocol::{CaptureMessage, NoticeKind, ToolAction, ToolCommand, ToolResponse};
 use ultrass_storage::{set_data_root, Settings};
 use ultrass_ui::capture_controller::{CaptureController, CaptureCoordinator, CapturePermit, Request};
 use ultrass_ui::compositor::UiRuntime;
@@ -30,24 +30,70 @@ const FINISH_TIMEOUT: Duration = Duration::from_millis(400);
 
 static NEXT_CAPTURE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Coordinates overlay hiding with Smooth Shell over its scoped named pipe.
+/// Coordinates overlay hiding and Pill notifications with Smooth Shell over its scoped named pipe.
 /// Spawns a lightweight 2s heartbeat while the permit is held (e.g. during scrolling capture)
 /// and sends `CaptureFinished` on drop.
 struct ShellCaptureCoordinator {
     shell_pipe: String,
     shell_expected: bool,
+    notify_tx: Mutex<mpsc::Sender<CaptureMessage>>,
 }
 
 impl ShellCaptureCoordinator {
     fn new(shell_expected: bool) -> Self {
+        let shell_pipe = tool_shell_pipe_name();
+        let (tx, rx) = mpsc::channel::<CaptureMessage>();
+        let pipe = shell_pipe.clone();
+        std::thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                let _ = send_capture_message(&pipe, &msg, FINISH_TIMEOUT);
+            }
+        });
         Self {
-            shell_pipe: tool_shell_pipe_name(),
+            shell_pipe,
             shell_expected,
+            notify_tx: Mutex::new(tx),
         }
     }
 }
 
 impl CaptureCoordinator for ShellCaptureCoordinator {
+    fn handles_notifications(&self) -> bool {
+        true
+    }
+
+    fn notify(
+        &self,
+        id: u64,
+        title: &str,
+        detail: &str,
+        kind: NoticeKind,
+        duration_ms: u32,
+    ) -> bool {
+        if !self.handles_notifications() {
+            return false;
+        }
+        if let Ok(tx) = self.notify_tx.lock() {
+            let _ = tx.send(CaptureMessage::Notify {
+                id,
+                title: title.to_string(),
+                detail: detail.to_string(),
+                kind,
+                duration_ms,
+            });
+        }
+        true
+    }
+
+    fn clear_toast(&self, id: u64) {
+        if !self.handles_notifications() {
+            return;
+        }
+        if let Ok(tx) = self.notify_tx.lock() {
+            let _ = tx.send(CaptureMessage::ClearToast { id });
+        }
+    }
+
     fn prepare(&self) -> Result<CapturePermit, String> {
         let pipe_up = pipe_exists(&self.shell_pipe);
         if !pipe_up {
@@ -139,13 +185,12 @@ pub fn run_tool_action(data_root: PathBuf, action: ToolAction, shell_running: bo
     let incoming = Arc::new(Mutex::new(vec![first]));
     let incoming_bg = incoming.clone();
     let main_tid = unsafe { GetCurrentThreadId() };
-    let stop_pipe = Arc::new(AtomicBool::new(false));
+    let stop_pipe = PipeStop::new();
     let stop_bg = stop_pipe.clone();
-    let pipe_for_thread = ui_pipe.clone();
 
     std::thread::spawn(move || {
         serve_json_pipe::<ToolCommand, ToolResponse, _>(
-            pipe_for_thread,
+            ui_pipe,
             stop_bg,
             Arc::new(move |cmd: ToolCommand, _client_pid: u32| {
                 let stop = matches!(cmd, ToolCommand::CloseUi);
@@ -252,7 +297,12 @@ pub fn run_tool_action(data_root: PathBuf, action: ToolAction, shell_running: bo
                 }
                 let request = d.borrow_mut().pending.take();
                 if let Some(request) = request {
-                    controller.start(request, Some(d), None);
+                    if matches!(request, Request::OpenEditor) {
+                        controller.open_editor(None, Some(d));
+                        d.borrow_mut().paint();
+                    } else {
+                        controller.start(request, Some(d), None);
+                    }
                 }
             }
         }
@@ -302,8 +352,7 @@ pub fn run_tool_action(data_root: PathBuf, action: ToolAction, shell_running: bo
         }
     }
 
-    stop_pipe.store(true, Ordering::Relaxed);
-    poke_pipe(&ui_pipe);
+    stop_pipe.signal();
 
     drop(dashboard);
     drop(controller);

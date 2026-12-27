@@ -150,6 +150,7 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             }
             if !allowed(l.GetAccessStatus()) {
                 denied = true;
+                late = 0;
                 retries.clear();
                 continue;
             }
@@ -157,6 +158,7 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
             let Ok(list) = l.GetNotificationsAsync(NotificationKinds::Toast).and_then(|a| a.join()) else { continue };
             let ids: Vec<u32> = (&list).into_iter().filter_map(|n| n.Id().ok()).collect();
             if seen.is_some() && ids.len() == looked.len() && ids.iter().all(|i| looked.contains(i)) {
+                late = 0;
                 if from_look && retries.is_empty() {
                     let t = Instant::now();
                     retries.push(t + Duration::from_millis(LOOK_RETRY_1_MS));

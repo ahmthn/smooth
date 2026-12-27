@@ -92,6 +92,18 @@ pub enum Msg {
     },
     /// Integrated tool Dashboard saved capture settings; reload into Smooth config.
     ToolSettingsChanged,
+    /// Integrated tool process requests a Smooth Pill notification.
+    ToolNotify {
+        id: u64,
+        title: String,
+        detail: String,
+        kind: ultrass_protocol::NoticeKind,
+        duration_ms: u32,
+    },
+    /// Integrated tool process clears a previously shown tool Pill notification by id.
+    ToolClearToast {
+        id: u64,
+    },
 }
 
 /// A way back to the interface's thread, which it wakes up.

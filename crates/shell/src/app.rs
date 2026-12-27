@@ -45,6 +45,8 @@ pub enum Tick {
     /// Is anything covering a screen?
     Look,
     Cover,
+    /// Wait for Explorer's taskbar to appear before taking over tray/taskbar/strips.
+    ExplorerWait,
     Tip,
     /// The pointer left a preview.
     Unhover,
@@ -241,6 +243,8 @@ pub struct App {
     tool_broker: Option<crate::tools::broker::BrokerHandle>,
     /// Multi-monitor Shift+Wheel screen zoomer (`Magnification.dll`).
     zoomer: Option<os::zoom::Zoomer>,
+    /// True once Explorer's `Shell_TrayWnd` has been observed and handed off.
+    explorer_ready: bool,
     quit: bool,
 }
 
@@ -343,6 +347,7 @@ impl App {
             tool_capture: None,
             tool_broker: None,
             zoomer: None,
+            explorer_ready: false,
             quit: false,
         };
         a.tool_broker = Some(crate::tools::broker::start(a.link.clone()));
@@ -616,6 +621,7 @@ impl App {
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover(),
+            Tick::ExplorerWait => self.ensure_explorer_handoff(),
             Tick::Tip => self.show_tip(),
             Tick::Unhover => {
                 if self.soft {
@@ -772,14 +778,18 @@ impl App {
             Ev::Power => self.power(),
             Ev::Explorer => {
                 // A new taskbar knows nothing about the old one, nor about our strips.
-                if !self.run.trial {
-                    taskbar::cover_again();
+                if !self.run.trial && self.st.cfg.general.replace_taskbar {
+                    if !self.explorer_ready {
+                        self.ensure_explorer_handoff();
+                    } else if !taskbar::explorer_bars().is_empty() {
+                        taskbar::cover_again();
+                        for s in &mut self.screens {
+                            s.forget_strip();
+                        }
+                        self.reserve();
+                        self.after(Tick::Cover, 1500);
+                    }
                 }
-                for s in &mut self.screens {
-                    s.forget_strip();
-                }
-                self.reserve();
-                self.after(Tick::Cover, 1500);
             }
             Ev::Ending => {
                 self.screen_time();
@@ -1119,6 +1129,10 @@ impl App {
                     let _ = reply.send(ultrass_protocol::CaptureMessage::Busy);
                     return;
                 }
+                if self.st.toast.as_ref().is_some_and(|t| t.kind == Some(ultrass_protocol::NoticeKind::Countdown)) {
+                    self.st.toast = None;
+                    self.dirty |= topic::PILL | topic::NOTES;
+                }
                 if let Some(z) = self.zoomer.as_ref() {
                     z.pause_for_capture();
                 }
@@ -1182,6 +1196,15 @@ impl App {
                 if crate::tools::settings::import_runtime_settings(&mut self.st.cfg, &util::data_dir()) {
                     let _ = self.st.cfg.save(&file("config.toml"));
                     self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::ToolNotify { id, title, detail, kind, duration_ms } => {
+                self.tool_toast(id, &title, &detail, kind, duration_ms);
+            }
+            Msg::ToolClearToast { id } => {
+                if self.st.toast.as_ref().is_some_and(|t| t.tool_id == Some(id)) {
+                    self.st.toast = None;
+                    self.dirty |= topic::PILL | topic::NOTES;
                 }
             }
         }
@@ -1301,6 +1324,8 @@ impl App {
             self.failed += 1;
             if self.failed == GIVE_BACK && !self.run.trial {
                 // Nothing to show, so nobody should have to do without the real one.
+                self.explorer_ready = false;
+                self.cancel(Tick::ExplorerWait);
                 keys::stop();
                 tray::stop();
                 taskbar::give_back(Duration::ZERO);
@@ -1375,23 +1400,42 @@ impl App {
             self.zoomer = None;
         }
         if on && g.replace_taskbar {
-            taskbar::hide();
-            self.after(Tick::Cover, 500);
-            // Better before there is a tray host of ours in between, but not at any price.
-            taskbar::finish(Duration::from_millis(300));
-            tray::start(self.link.post(Msg::Tray));
+            self.after(Tick::ExplorerWait, 0);
         } else if on {
+            self.explorer_ready = false;
+            self.cancel(Tick::ExplorerWait);
             tray::stop();
             taskbar::give_back(Duration::ZERO);
             self.st.tray.clear();
         }
         self.reserve();
     }
+    /// Phase-2 handoff: only hide Explorer's taskbar, start the tray host, and reserve strips
+    /// once real `explorer.exe` `Shell_TrayWnd` exists (safe for zero-delay logon startup).
+    fn ensure_explorer_handoff(&mut self) {
+        if self.run.trial || !self.st.cfg.general.replace_taskbar {
+            return;
+        }
+        if taskbar::explorer_bars().is_empty() {
+            self.explorer_ready = false;
+            self.later(Tick::ExplorerWait, 150);
+            return;
+        }
+        self.cancel(Tick::ExplorerWait);
+        let first = !self.explorer_ready;
+        self.explorer_ready = true;
+        taskbar::hide();
+        self.after(Tick::Cover, 500);
+        if first {
+            tray::start(self.link.post(Msg::Tray));
+            self.reserve();
+        }
+    }
     /// Keep maximised windows off the bar, or keep an eye on whether they reach it.
     fn reserve(&mut self) {
         let c = &self.st.cfg;
         wins::FOLLOW.store(c.bar.hide == Hide::Covered, Relaxed);
-        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial;
+        let on = c.bar.reserve_space && c.bar.hide == Hide::Never && c.general.replace_taskbar && !self.run.trial && self.explorer_ready;
         for s in &mut self.screens {
             s.reserve(&self.st, on);
         }
@@ -1932,16 +1976,35 @@ impl App {
             }
         }
         if self.st.cfg.alerts.in_pill && !self.quiet() {
-            self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
+            self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender, tool_id: None, kind: None, swatch: None });
             self.dirty |= topic::NOTES;
         }
     }
     /// A message of our own.
     pub fn say(&mut self, title: &str, body: &str) {
         let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };
-        self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender });
+        self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender, tool_id: None, kind: None, swatch: None });
         crate::uia::announce(self, &format!("{title} {body}"));
         self.dirty |= topic::NOTES;
+    }
+    /// A compact Pill notification sent by the integrated screen tool process.
+    pub fn tool_toast(&mut self, id: u64, title: &str, body: &str, kind: ultrass_protocol::NoticeKind, duration_ms: u32) {
+        let swatch = if kind == ultrass_protocol::NoticeKind::Color {
+            body.split_whitespace().next().and_then(Color::parse)
+        } else {
+            None
+        };
+        let dur = if duration_ms > 0 {
+            Duration::from_millis(duration_ms as u64)
+        } else {
+            Duration::from_secs(self.st.cfg.alerts.seconds as u64)
+        };
+        let n = notify::Note { id: 0, app: smooth_core::APP.into(), aumid: String::new(), title: title.into(), body: body.into(), at: util::now(), face: None, link: None };
+        self.st.toast = Some(Toast { note: n, until: Instant::now() + dur, to: To::Dismiss, tool_id: Some(id), kind: Some(kind), swatch });
+        if kind != ultrass_protocol::NoticeKind::Countdown {
+            crate::uia::announce(self, &format!("{title} {body}"));
+        }
+        self.dirty |= topic::PILL | topic::NOTES;
     }
     /// Whether the tray icons are shown in a panel, which has the keyboard. On the bar they leave it where it is.
     fn tray_in_panel(&self) -> bool {

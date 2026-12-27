@@ -270,6 +270,9 @@ pub struct Toast {
     pub until: Instant,
     /// Where a click leads.
     pub to: To,
+    pub tool_id: Option<u64>,
+    pub kind: Option<ultrass_protocol::NoticeKind>,
+    pub swatch: Option<Color>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum To {
@@ -278,6 +281,8 @@ pub enum To {
     /// A thread of T3 Code.
     Thread(String),
     Update,
+    /// Clicking dismisses the local tool pill notification.
+    Dismiss,
 }
 
 /// What is known about new versions.
@@ -591,8 +596,15 @@ impl State {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
+        let urgent_toast = toast.is_some()
+            && matches!(
+                self.toast.as_ref().and_then(|t| t.kind),
+                Some(ultrass_protocol::NoticeKind::Warning | ultrass_protocol::NoticeKind::Error)
+            );
         if self.volume_until.is_some_and(|t| t > now) {
             Pill::Volume
+        } else if urgent_toast {
+            Pill::Toast
         } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
             Pill::Shot

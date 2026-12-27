@@ -145,3 +145,65 @@ fn expired_lease_allows_new_capture() {
     let lease = slot.as_ref().unwrap();
     assert_eq!((lease.id, lease.pid, lease.deadline), (2, 200, next + LEASE_DURATION));
 }
+
+#[test]
+fn tool_toast_compact_height_and_warning_priority() {
+    use crate::state::{Pill, Shot, State, To, Toast};
+    use crate::views::bar::{pill_height, PILL_H};
+    use ultrass_protocol::NoticeKind;
+
+    let mut st = State::new(
+        Default::default(),
+        smooth_platform::util::SystemLook {
+            dark: true,
+            transparency: true,
+            animations: true,
+            h24: true,
+            lang: smooth_core::i18n::Locale::En,
+            accent: None,
+        },
+    );
+    let now = Instant::now();
+    let note = smooth_platform::notify::Note {
+        id: 0,
+        app: smooth_core::APP.into(),
+        aumid: String::new(),
+        title: "Metin (OCR)".into(),
+        body: "12 karakter kopyalandı.".into(),
+        at: 0,
+        face: None,
+        link: None,
+    };
+
+    // Tool toast uses compact 46px PILL_H matching Pill::Shot.
+    st.toast = Some(Toast {
+        note: note.clone(),
+        until: now + Duration::from_secs(3),
+        to: To::Dismiss,
+        tool_id: Some(42),
+        kind: Some(NoticeKind::Success),
+        swatch: None,
+    });
+    assert_eq!(st.pill(), Pill::Toast);
+    assert_eq!(pill_height(&st), PILL_H);
+
+    // Warning tool toast takes precedence over a newer Pill::Shot.
+    st.shot = Some(Shot { id: 1, until: now + Duration::from_secs(8), away: false });
+    assert_eq!(st.pill(), Pill::Shot);
+    st.toast.as_mut().unwrap().kind = Some(NoticeKind::Warning);
+    assert_eq!(st.pill(), Pill::Toast);
+    assert_eq!(pill_height(&st), PILL_H);
+
+    // Regular Windows notification keeps 62px height.
+    st.shot = None;
+    st.toast = Some(Toast {
+        note,
+        until: now + Duration::from_secs(3),
+        to: To::Sender,
+        tool_id: None,
+        kind: None,
+        swatch: None,
+    });
+    assert_eq!(st.pill(), Pill::Toast);
+    assert_eq!(pill_height(&st), 62.0);
+}

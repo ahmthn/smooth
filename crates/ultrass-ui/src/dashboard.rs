@@ -2,7 +2,6 @@
 
 use crate::capture_controller::Request;
 use crate::compositor::GlassSurface;
-use crate::editor_window::run_annotation_editor;
 use crate::pin_window::open_pin_window;
 use crate::theme::{ThemeState, PRESETS};
 use crate::widgets::{rect_has, HitAction, HitZone, PrefToggle, UiCtx};
@@ -434,12 +433,8 @@ impl DashboardWindow {
                 self.paint();
             }
             HitAction::EditLast => {
-                if let Some(img) = self.last_image.clone() {
-                    if let Some(edited) = run_annotation_editor((*img).clone(), self.theme.palette)
-                    {
-                        self.pending = Some(Request::Edited(edited));
-                    }
-                    self.paint();
+                if self.last_image.is_some() {
+                    self.pending = Some(Request::OpenEditor);
                 }
             }
             HitAction::PinLast => {

@@ -6,9 +6,9 @@ use std::cell::RefCell;
 use std::mem::size_of;
 use std::sync::Once;
 use ultrass_imaging::editor_model::{Edit, EditHistory, EditTool};
-use ultrass_imaging::superres::bgra_to_cf_dib;
+use ultrass_imaging::superres::{cf_dib_byte_len, write_bgra_to_cf_dib};
 use ultrass_imaging::BgraImage;
-use ultrass_platform::clipboard::copy_dib;
+use ultrass_platform::clipboard::copy_dib_with;
 use ultrass_platform::icons::{apply_window_icon, load_app_icons};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -498,7 +498,8 @@ unsafe extern "system" fn ed_wndproc(
                                             let image = st.history.image.clone();
                                             st.copy_label = Some("…");
                                             st.copying = Some(crate::jobs::spawn(move || {
-                                                copy_dib(&bgra_to_cf_dib(&image))
+                                                let len = cf_dib_byte_len(image.width, image.height);
+                                                copy_dib_with(len, |dst| write_bgra_to_cf_dib(&image, dst))
                                                     .map(|_| ())
                                                     .map_err(|e| e.to_string())
                                             }));
@@ -506,6 +507,9 @@ unsafe extern "system" fn ed_wndproc(
                                         }
                                     }
                                     EdAction::Done => {
+                                        if st.copying.is_some() {
+                                            return;
+                                        }
                                         st.saved_output = Some(st.history.image.clone());
                                         close = true;
                                     }
@@ -638,7 +642,7 @@ unsafe extern "system" fn ed_wndproc(
     }
 }
 
-pub fn run_annotation_editor(image: BgraImage, palette: Palette) -> Option<BgraImage> {
+pub fn run_annotation_editor(image: BgraImage, palette: Palette) -> Result<Option<BgraImage>, String> {
     ensure_ed_class();
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN).max(800) };
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN).max(600) };
@@ -665,36 +669,72 @@ pub fn run_annotation_editor(image: BgraImage, palette: Palette) -> Option<BgraI
         });
     });
 
-    let hwnd = unsafe {
-        let hinst = GetModuleHandleW(None).ok()?;
-        CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            ED_CLASS,
-            w!("UltraSS — Görüntü Düzenleyici"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            (sw - win_w) / 2,
-            (sh - win_h) / 2,
-            win_w,
-            win_h,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        )
-        .ok()?
+    let hwnd = match unsafe {
+        GetModuleHandleW(None).and_then(|hinst| {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                ED_CLASS,
+                w!("UltraSS — Görüntü Düzenleyici"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                (sw - win_w) / 2,
+                (sh - win_h) / 2,
+                win_w,
+                win_h,
+                None,
+                None,
+                Some(hinst.into()),
+                None,
+            )
+        })
+    } {
+        Ok(hwnd) => hwnd,
+        Err(e) => {
+            ACTIVE_ED.with_borrow_mut(|slot| *slot = None);
+            return Err(e.to_string());
+        }
     };
     apply_window_icon(hwnd);
 
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let mut msg = MSG::default();
-        while IsWindow(Some(hwnd)).as_bool() && GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        while IsWindow(Some(hwnd)).as_bool() {
+            let ret = GetMessageW(&mut msg, None, 0, 0).0;
+            if ret <= 0 {
+                break;
+            }
+            let handled = if msg.message == WM_KEYDOWN
+                && (msg.wParam.0 == 0x0D || msg.wParam.0 == 0x1B)
+            {
+                ACTIVE_ED.with_borrow_mut(|slot| {
+                    let Some(st) = slot.as_mut() else {
+                        return false;
+                    };
+                    let Some((eh, _)) = st.text_edit else {
+                        return false;
+                    };
+                    if msg.hwnd != eh {
+                        return false;
+                    }
+                    if msg.wParam.0 == 0x0D {
+                        commit_inline_text(st);
+                    } else if let Some((h, _)) = st.text_edit.take() {
+                        let _ = DestroyWindow(h);
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    true
+                })
+            } else {
+                false
+            };
+            if !handled {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 
-    ACTIVE_ED.with_borrow_mut(|slot| slot.take().and_then(|s| s.saved_output))
+    Ok(ACTIVE_ED.with_borrow_mut(|slot| slot.take().and_then(|s| s.saved_output)))
 }
 
 #[cfg(test)]

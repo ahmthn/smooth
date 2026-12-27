@@ -131,17 +131,27 @@ pub fn resize_bgra_fast(
 
 pub struct SuperResOutput {
     pub image: BgraImage,
-    pub dib: Vec<u8>,
     pub effective_factor: u32,
 }
 
-/// Builds a 24-bit bottom-up CF_DIB (40-byte BITMAPINFOHEADER + 4-byte aligned BGR rows).
-pub fn bgra_to_cf_dib(img: &BgraImage) -> Vec<u8> {
+fn cf_dib_stride(width: u32) -> usize {
+    (width as usize * 3 + 3) & !3
+}
+
+/// 40-byte BITMAPINFOHEADER followed by DWORD-aligned 24-bit BGR rows.
+pub fn cf_dib_byte_len(width: u32, height: u32) -> usize {
+    40 + cf_dib_stride(width) * height as usize
+}
+
+/// Writes a bottom-up CF_DIB, leaving any bytes beyond the DIB untouched.
+pub fn write_bgra_to_cf_dib(img: &BgraImage, dst: &mut [u8]) {
+    let len = cf_dib_byte_len(img.width, img.height);
+    assert!(dst.len() >= len, "CF_DIB destination too small");
+    let dib = &mut dst[..len];
     let w = img.width as usize;
     let h = img.height as usize;
-    let stride = (w * 3 + 3) & !3;
-    let byte_count = stride * h;
-    let mut dib = vec![0u8; 40 + byte_count];
+    let stride = cf_dib_stride(img.width);
+    let byte_count = len - 40;
 
     // BITMAPINFOHEADER (40 bytes, little-endian)
     dib[0..4].copy_from_slice(&40u32.to_le_bytes());
@@ -153,7 +163,7 @@ pub fn bgra_to_cf_dib(img: &BgraImage) -> Vec<u8> {
     dib[20..24].copy_from_slice(&(byte_count as u32).to_le_bytes());
     dib[24..28].copy_from_slice(&3780i32.to_le_bytes()); // 96 DPI
     dib[28..32].copy_from_slice(&3780i32.to_le_bytes());
-    // biClrUsed = 0, biClrImportant = 0 already zeroed
+    dib[32..40].fill(0); // biClrUsed, biClrImportant
 
     let src_stride = w * 4;
     for y in 0..h {
@@ -167,7 +177,13 @@ pub fn bgra_to_cf_dib(img: &BgraImage) -> Vec<u8> {
             dst_row[d + 1] = src_row[s + 1]; // G
             dst_row[d + 2] = src_row[s + 2]; // R
         }
+        dst_row[w * 3..].fill(0);
     }
+}
+
+pub fn bgra_to_cf_dib(img: &BgraImage) -> Vec<u8> {
+    let mut dib = vec![0; cf_dib_byte_len(img.width, img.height)];
+    write_bgra_to_cf_dib(img, &mut dib);
     dib
 }
 
@@ -189,7 +205,7 @@ fn gaussian_kernel_1d(sigma: f32) -> Vec<f32> {
 }
 
 /// Applies row-banded separable Gaussian unsharp mask + 4% contrast IN-PLACE on a BGRA image
-/// using only a `(2*radius + 1)`-row sliding ring buffer (avoids allocating a full second image).
+/// using fixed rings for horizontally blurred rows and delayed output rows.
 fn apply_unsharp_contrast_in_place(
     img: &mut BgraImage,
     sigma: f32,
@@ -240,12 +256,20 @@ fn apply_unsharp_contrast_in_place(
     let bias = -0.04 * mean_luma;
 
     // Output rows lag by `r` so we never overwrite a source row still needed by the ring buffer.
-    let mut pending_rows: Vec<Vec<u8>> = Vec::with_capacity(r + 1);
+    let row_bytes = w * 4;
+    let slots = r + 1;
+    let mut pending_rows = vec![255u8; slots * row_bytes];
+    let flush_row = |data: &mut [u8], pending: &[u8], y: usize| {
+        let start = (y % slots) * row_bytes;
+        data[y * row_bytes..(y + 1) * row_bytes]
+            .copy_from_slice(&pending[start..start + row_bytes]);
+    };
     let mut ring_head = 0usize; // index in `ring` corresponding to (y - r)
 
     for y in 0..h {
-        let mut out_row = vec![255u8; w * 4];
-        let orig_row = &img.data[y * w * 4..(y + 1) * w * 4];
+        let start = (y % slots) * row_bytes;
+        let out_row = &mut pending_rows[start..start + row_bytes];
+        let orig_row = &img.data[y * row_bytes..(y + 1) * row_bytes];
         for x in 0..w {
             let d = x * 3;
             let mut bb = 0.0f32;
@@ -265,13 +289,10 @@ fn apply_unsharp_contrast_in_place(
             out_row[o + 1] = fg;
             out_row[o + 2] = fr;
         }
-        pending_rows.push(out_row);
 
-        // Once we have processed `r` rows ahead of `write_y`, we can safely overwrite `write_y` in `img.data`.
-        if pending_rows.len() > r {
-            let write_y = y - r;
-            let finished = pending_rows.remove(0);
-            img.data[write_y * w * 4..(write_y + 1) * w * 4].copy_from_slice(&finished);
+        // The next iteration reuses the slot just flushed.
+        if y >= r {
+            flush_row(&mut img.data, &pending_rows, y - r);
         }
 
         // Advance ring buffer for next row (y + 1 + r)
@@ -283,20 +304,16 @@ fn apply_unsharp_contrast_in_place(
     }
 
     // Flush remaining buffered rows
-    let start_y = h - pending_rows.len();
-    for (i, finished) in pending_rows.into_iter().enumerate() {
-        let write_y = start_y + i;
-        img.data[write_y * w * 4..(write_y + 1) * w * 4].copy_from_slice(&finished);
+    for y in h.saturating_sub(r)..h {
+        flush_row(&mut img.data, &pending_rows, y);
     }
 }
 
 pub fn process_super_resolution(src: &BgraImage, mode: ScaleMode) -> Result<SuperResOutput, ImagingError> {
     let factor = effective_scale_for(src.width, src.height, mode);
     if factor == 1 {
-        let dib = bgra_to_cf_dib(src);
         return Ok(SuperResOutput {
             image: src.clone(),
-            dib,
             effective_factor: 1,
         });
     }
@@ -333,10 +350,8 @@ pub fn process_super_resolution(src: &BgraImage, mode: ScaleMode) -> Result<Supe
         apply_unsharp_contrast_in_place(&mut scaled, sigma, amount, mean_luma);
     }
 
-    let dib = bgra_to_cf_dib(&scaled);
     Ok(SuperResOutput {
         image: scaled,
-        dib,
         effective_factor: factor,
     })
 }
@@ -362,8 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn super_resolution_modes_and_dib_alignment() {
-        // Odd width (13x7) tests 4-byte DIB row stride alignment: 13*3=39 -> padded to 40
+    fn super_resolution_modes() {
         let mut src = BgraImage::new_solid(13, 7, 40, 120, 200, 255);
         // Add a high-contrast vertical stripe so unsharp has real edges
         for y in 0..7 {
@@ -382,12 +396,64 @@ mod tests {
             assert_eq!(out.image.width, 13 * f);
             assert_eq!(out.image.height, 7 * f);
 
-            let expected_stride = ((out.image.width as usize) * 3 + 3) & !3;
-            assert_eq!(out.dib.len(), 40 + expected_stride * out.image.height as usize);
-            assert_eq!(u32::from_le_bytes(out.dib[0..4].try_into().unwrap()), 40);
-            assert_eq!(i32::from_le_bytes(out.dib[4..8].try_into().unwrap()), out.image.width as i32);
-            assert_eq!(i32::from_le_bytes(out.dib[8..12].try_into().unwrap()), out.image.height as i32);
-            assert_eq!(u16::from_le_bytes(out.dib[14..16].try_into().unwrap()), 24);
+            assert_eq!(out.image.data.len(), (13 * 7 * f * f * 4) as usize);
+            if f == 1 {
+                assert_eq!(out.image.data, src.data);
+            }
+        }
+    }
+
+    #[test]
+    fn direct_dib_matches_owned_dib_and_zeroes_padding() {
+        // Cover every padding length and use distinct colors for top and bottom.
+        for (width, stride) in [(1, 4), (2, 8), (3, 12), (4, 12), (13, 40)] {
+            let mut img = BgraImage::new_solid(width, 2, 1, 2, 3, 99);
+            let w = width as usize;
+            for px in img.data[w * 4..].chunks_exact_mut(4) {
+                px.copy_from_slice(&[4, 5, 6, 77]);
+            }
+            let len = cf_dib_byte_len(width, 2);
+            assert_eq!(len, 40 + 2 * stride);
+            let mut dst = vec![0xab; len + 1];
+            write_bgra_to_cf_dib(&img, &mut dst);
+            assert_eq!(&dst[..len], bgra_to_cf_dib(&img).as_slice());
+            assert_eq!(dst[len], 0xab);
+            assert_eq!(&dst[..4], &40u32.to_le_bytes());
+            assert_eq!(&dst[4..8], &width.to_le_bytes());
+            assert_eq!(&dst[8..12], &2i32.to_le_bytes());
+            assert_eq!(&dst[12..16], &[1, 0, 24, 0]);
+            assert_eq!(&dst[20..24], &((len - 40) as u32).to_le_bytes());
+            assert_eq!(&dst[32..40], &[0; 8]);
+            let colors = [[4u8, 5, 6], [1, 2, 3]];
+            for (row, bgr) in dst[40..len].chunks_exact(stride).zip(colors) {
+                assert_eq!(&row[..w * 3], bgr.repeat(w).as_slice());
+                assert!(row[w * 3..].iter().all(|&b| b == 0));
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "CF_DIB destination too small")]
+    fn direct_dib_rejects_short_buffer() {
+        let img = BgraImage::new_solid(1, 1, 1, 2, 3, 255);
+        write_bgra_to_cf_dib(&img, &mut [0; 43]);
+    }
+
+    #[test]
+    fn unsharp_flushes_short_images_and_reused_slots_in_order() {
+        // With zero sharpening, the 4% contrast change rounds away near the mean.
+        for height in [1, 3, 5, 6, 19] {
+            let mut img = BgraImage::new_solid(2, height, 128, 129, 130, 0);
+            for (y, row) in img.data.chunks_exact_mut(8).enumerate() {
+                row[0] = 119 + y as u8;
+                row[6] = 137 - y as u8;
+            }
+            let mut expected = img.data.clone();
+            for px in expected.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            apply_unsharp_contrast_in_place(&mut img, 1.5, 0.0, 128.0);
+            assert_eq!(img.data, expected);
         }
     }
 }

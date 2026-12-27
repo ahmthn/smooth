@@ -174,6 +174,19 @@ pub enum ToolResponse {
     Error { message: String },
 }
 
+/// Semantic category for Smooth Pill notifications sent by the tool process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeKind {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+    Color,
+    Countdown,
+}
+
 /// Overlay visibility coordination protocol between the tool process and Smooth Shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "msg", rename_all = "snake_case")]
@@ -198,6 +211,18 @@ pub enum CaptureMessage {
         reason: String,
     },
     SettingsChanged,
+    Notify {
+        id: u64,
+        title: String,
+        detail: String,
+        #[serde(default)]
+        kind: NoticeKind,
+        #[serde(default)]
+        duration_ms: u32,
+    },
+    ClearToast {
+        id: u64,
+    },
     Busy,
 }
 
@@ -250,9 +275,28 @@ mod tests {
             CaptureMessage::CaptureRenew { id: 7 },
             CaptureMessage::CaptureFinished { id: 7 },
             CaptureMessage::SettingsChanged,
+            CaptureMessage::Notify {
+                id: 9,
+                title: "Metin (OCR)".into(),
+                detail: "42 karakter kopyalandı.".into(),
+                kind: NoticeKind::Success,
+                duration_ms: 2600,
+            },
+            CaptureMessage::ClearToast { id: 9 },
         ] {
             let json = serde_json::to_string(&msg).unwrap();
             assert_eq!(serde_json::from_str::<CaptureMessage>(&json).unwrap(), msg);
         }
+        let minimal = r#"{"msg":"notify","id":3,"title":"Test","detail":"Ok"}"#;
+        assert_eq!(
+            serde_json::from_str::<CaptureMessage>(minimal).unwrap(),
+            CaptureMessage::Notify {
+                id: 3,
+                title: "Test".into(),
+                detail: "Ok".into(),
+                kind: NoticeKind::Info,
+                duration_ms: 0,
+            }
+        );
     }
 }

@@ -12,7 +12,7 @@ use smooth_shapes::color::Palette;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ultrass_imaging::capture::{
@@ -24,13 +24,15 @@ use ultrass_imaging::codecs::{
 };
 use ultrass_imaging::ocr::{recognize_text, OcrOutcome};
 use ultrass_imaging::stitch::capture_scrolling_region;
-use ultrass_imaging::superres::{bgra_to_cf_dib, process_super_resolution, ScaleMode};
+use ultrass_imaging::superres::{
+    cf_dib_byte_len, process_super_resolution, write_bgra_to_cf_dib, ScaleMode,
+};
 use ultrass_imaging::BgraImage;
-use ultrass_platform::clipboard::{copy_dib, copy_dib_shot, copy_text};
+use ultrass_platform::clipboard::{copy_dib_shot_with, copy_dib_with, copy_text};
 use ultrass_platform::shell_helpers::pick_image_file_dialog;
 use ultrass_platform::single_instance::CaptureGuard;
 use ultrass_platform::sound::play_shutter_sound;
-use ultrass_protocol::ToolCommand;
+use ultrass_protocol::{NoticeKind, ToolCommand};
 use ultrass_storage::{OcrMode, Settings};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -67,6 +69,23 @@ impl Drop for CapturePermit {
 
 pub trait CaptureCoordinator: Send + Sync {
     fn prepare(&self) -> Result<CapturePermit, String>;
+
+    fn handles_notifications(&self) -> bool {
+        false
+    }
+
+    fn notify(
+        &self,
+        _id: u64,
+        _title: &str,
+        _detail: &str,
+        _kind: NoticeKind,
+        _duration_ms: u32,
+    ) -> bool {
+        false
+    }
+
+    fn clear_toast(&self, _id: u64) {}
 }
 
 pub struct NoopCoordinator;
@@ -100,6 +119,7 @@ const ESC_ID: i32 = 0x5142;
 
 pub enum Request {
     Capture(ToolCommand),
+    OpenEditor,
     Edited(BgraImage),
     PreviewOcr(Arc<BgraImage>),
     Save(Arc<BgraImage>),
@@ -118,10 +138,11 @@ enum Output {
         recent: Option<Vec<RecentCapture>>,
         detail: String,
         ok: bool,
+        shot_id: Option<u64>,
     },
     Saved(PathBuf, Vec<RecentCapture>),
     Preview(BgraImage, OcrOutcome),
-    Notice(&'static str, String),
+    Notice(&'static str, String, NoticeKind),
 }
 
 fn save(img: &BgraImage, settings: &Settings) -> Result<(PathBuf, Vec<RecentCapture>), String> {
@@ -138,6 +159,11 @@ fn next_capture_id() -> u64 {
     ((std::process::id() as u64) << 32) | seq
 }
 
+fn next_toast_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn process(img: BgraImage, mode: ScaleMode, settings: Settings) -> Result<Output, String> {
     let out = process_super_resolution(&img, mode).map_err(|e| e.to_string())?;
     let mut detail = format!(
@@ -146,15 +172,18 @@ fn process(img: BgraImage, mode: ScaleMode, settings: Settings) -> Result<Output
     );
     drop(img);
     let mut ok = true;
+    let mut shot_id = None;
     if settings.clipboard {
-        if copy_dib_shot(&out.dib, next_capture_id()).is_ok() {
+        let cid = next_capture_id();
+        let len = cf_dib_byte_len(out.image.width, out.image.height);
+        if copy_dib_shot_with(len, cid, |dst| write_bgra_to_cf_dib(&out.image, dst)).is_ok() {
+            shot_id = Some(cid);
             detail.push_str(" · Panoda");
         } else {
             detail.push_str(" · Pano hatası");
             ok = false;
         }
     }
-    drop(out.dib);
     let mut path = None;
     let mut recent = None;
     if settings.autosave || !settings.clipboard {
@@ -185,6 +214,7 @@ fn process(img: BgraImage, mode: ScaleMode, settings: Settings) -> Result<Output
         recent,
         detail,
         ok,
+        shot_id,
     })
 }
 
@@ -236,6 +266,7 @@ struct Countdown {
     hotkey: bool,
     deadline: Instant,
     shown: u64,
+    toast_id: u64,
     cmd: ToolCommand,
 }
 
@@ -315,8 +346,27 @@ impl CaptureController {
     /// or a user-chosen image file via native file picker.
     pub fn open_editor(&mut self, file: Option<PathBuf>, dash: Option<&Dashboard>) {
         if self.session.is_some() {
+            self.status_kind(
+                dash,
+                "Düzenleyici",
+                "Başka bir yakalama işlemi sürüyor.",
+                false,
+                NoticeKind::Warning,
+                3000,
+            );
             return;
         }
+        let Some(guard) = CaptureGuard::acquire() else {
+            self.status_kind(
+                dash,
+                "Düzenleyici",
+                "Başka bir yakalama işlemi sürüyor.",
+                false,
+                NoticeKind::Warning,
+                3000,
+            );
+            return;
+        };
         let (palette, dash_img, owner) = if let Some(d) = dash {
             let d = d.borrow();
             (d.theme.palette, d.last_image.clone(), Some(d.hwnd))
@@ -330,7 +380,14 @@ impl CaptureController {
             match load_capture_bgra(&path) {
                 Ok(img) => Some(img),
                 Err(e) => {
-                    self.status(dash, "Düzenleyici", &format!("Görsel açılamadı: {e}"), false);
+                    self.status_kind(
+                        dash,
+                        "Düzenleyici",
+                        &format!("Görsel açılamadı: {e}"),
+                        false,
+                        NoticeKind::Error,
+                        4000,
+                    );
                     return;
                 }
             }
@@ -340,7 +397,14 @@ impl CaptureController {
             match load_capture_bgra(&path) {
                 Ok(img) => Some(img),
                 Err(e) => {
-                    self.status(dash, "Düzenleyici", &format!("Görsel açılamadı: {e}"), false);
+                    self.status_kind(
+                        dash,
+                        "Düzenleyici",
+                        &format!("Görsel açılamadı: {e}"),
+                        false,
+                        NoticeKind::Error,
+                        4000,
+                    );
                     return;
                 }
             }
@@ -349,20 +413,57 @@ impl CaptureController {
         };
 
         if let Some(img) = image {
-            if let Some(edited) = run_annotation_editor(img, palette) {
-                self.start(Request::Edited(edited), dash, None);
+            match run_annotation_editor(img, palette) {
+                Ok(Some(edited)) => {
+                    self.start(Request::Edited(edited), dash, Some(guard));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    self.status_kind(
+                        dash,
+                        "Düzenleyici",
+                        &format!("Düzenleyici açılamadı: {e}"),
+                        false,
+                        NoticeKind::Error,
+                        4000,
+                    );
+                }
             }
         }
     }
 
     pub fn notify(&mut self, title: &str, detail: &str) {
+        self.notify_kind(next_toast_id(), title, detail, NoticeKind::Info, 2600);
+    }
+
+    fn notify_kind(
+        &mut self,
+        id: u64,
+        title: &str,
+        detail: &str,
+        kind: NoticeKind,
+        duration_ms: u32,
+    ) {
+        if self.coordinator.handles_notifications() {
+            self.coordinator.notify(id, title, detail, kind, duration_ms);
+            self.toast = None;
+            return;
+        }
         let palette = self
             .palette
             .get_or_insert_with(|| ThemeState::from_settings(&Settings::load_default()).palette);
-        self.toast = GlassToast::show(&self.gfx, palette, title, detail, 2200).ok();
+        self.toast = GlassToast::show(&self.gfx, palette, title, detail, duration_ms.max(800)).ok();
     }
 
-    fn status(&mut self, dash: Option<&Dashboard>, title: &str, detail: &str, ok: bool) {
+    fn status_kind(
+        &mut self,
+        dash: Option<&Dashboard>,
+        title: &str,
+        detail: &str,
+        ok: bool,
+        kind: NoticeKind,
+        duration_ms: u32,
+    ) {
         if let Some(d) = dash {
             let mut d = d.borrow_mut();
             self.palette = Some(d.theme.palette);
@@ -370,7 +471,7 @@ impl CaptureController {
             d.paint();
         }
         if !title.is_empty() {
-            self.notify(title, detail);
+            self.notify_kind(next_toast_id(), title, detail, kind, duration_ms);
         }
     }
 
@@ -411,6 +512,10 @@ impl CaptureController {
             hidden,
         });
         match req {
+            Request::OpenEditor => {
+                self.session = None;
+                self.open_editor(None, dash);
+            }
             Request::Capture(mut cmd) => {
                 // A dashboard click has no daemon target. Resolve the top eligible
                 // application before hiding the dashboard or displaying a countdown.
@@ -438,20 +543,35 @@ impl CaptureController {
                 let timer = unsafe { SetTimer(None, 0, 40, None) };
                 if timer == 0 {
                     self.session = None;
-                    self.status(dash, "Yakalama", "Geri sayım başlatılamadı.", false);
+                    self.status_kind(
+                        dash,
+                        "Yakalama",
+                        "Geri sayım başlatılamadı.",
+                        false,
+                        NoticeKind::Error,
+                        4000,
+                    );
                     return;
                 }
                 let hotkey = unsafe {
                     RegisterHotKey(None, ESC_ID, MOD_NOREPEAT, VK_ESCAPE.0 as u32).is_ok()
                 };
+                let toast_id = next_toast_id();
                 self.countdown = Some(Countdown {
                     timer,
                     hotkey,
                     deadline: Instant::now() + Duration::from_secs(delay),
                     shown: delay,
+                    toast_id,
                     cmd,
                 });
-                self.notify("Ekran yakalama", &format!("{delay} sn · Esc ile iptal"));
+                self.notify_kind(
+                    toast_id,
+                    "Ekran yakalama",
+                    &format!("{delay} sn · Esc ile iptal"),
+                    NoticeKind::Countdown,
+                    1500,
+                );
             }
             Request::Edited(img) => {
                 self.job = Some(jobs::spawn(move || {
@@ -460,10 +580,13 @@ impl CaptureController {
             }
             Request::Copy(img) => {
                 self.job = Some(jobs::spawn(move || {
-                    copy_dib(&bgra_to_cf_dib(&img)).map_err(|e| e.to_string())?;
+                    let len = cf_dib_byte_len(img.width, img.height);
+                    copy_dib_with(len, |dst| write_bgra_to_cf_dib(&img, dst))
+                        .map_err(|e| e.to_string())?;
                     Ok(Output::Notice(
                         "Pano",
                         "Son yakalama panoya kopyalandı.".into(),
+                        NoticeKind::Success,
                     ))
                 }))
             }
@@ -476,7 +599,9 @@ impl CaptureController {
             Request::Recent(path) => {
                 self.job = Some(jobs::spawn(move || {
                     let image = load_capture_bgra(&path).map_err(|e| e.to_string())?;
-                    copy_dib(&bgra_to_cf_dib(&image)).map_err(|e| e.to_string())?;
+                    let len = cf_dib_byte_len(image.width, image.height);
+                    copy_dib_with(len, |dst| write_bgra_to_cf_dib(&image, dst))
+                        .map_err(|e| e.to_string())?;
                     Ok(Output::Image {
                         thumb: image.downscale_box(760, 420),
                         image,
@@ -484,11 +609,12 @@ impl CaptureController {
                         recent: None,
                         detail: "Görsel panoya kopyalandı.".into(),
                         ok: true,
+                        shot_id: None,
                     })
                 }))
             }
             Request::PreviewOcr(img) => {
-                self.status(dash, "", "Metin taranıyor…", true);
+                self.status_kind(dash, "", "Metin taranıyor…", true, NoticeKind::Info, 0);
                 self.job = Some(jobs::spawn(move || {
                     let result = recognize_text(&img).map_err(|e| e.to_string())?;
                     if result.text.trim().is_empty() {
@@ -499,6 +625,7 @@ impl CaptureController {
                         Ok(Output::Notice(
                             "Metin (OCR)",
                             format!("{} karakter kopyalandı.", result.text.chars().count()),
+                            NoticeKind::Success,
                         ))
                     } else {
                         let mut image = Arc::unwrap_or_clone(img);
@@ -529,10 +656,12 @@ impl CaptureController {
             || (msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize)
             || (tick && unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 });
         if cancel {
+            let toast_id = c.toast_id;
             self.countdown = None;
+            self.coordinator.clear_toast(toast_id);
             self.toast = None;
             self.session = None;
-            self.status(dash, "", "Yakalama iptal edildi.", true);
+            self.status_kind(dash, "", "Yakalama iptal edildi.", true, NoticeKind::Info, 0);
         } else if tick {
             let left = c
                 .deadline
@@ -541,12 +670,21 @@ impl CaptureController {
                 .ceil() as u64;
             if left == 0 {
                 let cmd = c.cmd.clone();
+                let toast_id = c.toast_id;
                 self.countdown = None;
+                self.coordinator.clear_toast(toast_id);
                 self.toast = None;
                 self.capture(cmd);
             } else if c.shown != left {
                 c.shown = left;
-                self.notify("Ekran yakalama", &format!("{left} sn · Esc ile iptal"));
+                let toast_id = c.toast_id;
+                self.notify_kind(
+                    toast_id,
+                    "Ekran yakalama",
+                    &format!("{left} sn · Esc ile iptal"),
+                    NoticeKind::Countdown,
+                    1500,
+                );
             }
         }
     }
@@ -562,9 +700,9 @@ impl CaptureController {
         let session = self.session.as_mut().unwrap();
         let settings = session.settings.clone();
         let palette = self.palette.expect("capture session has a palette");
-        let (title, detail, ok) = match result {
-            Err(e) => ("İşlem tamamlanamadı", e, false),
-            Ok(Output::Notice(title, detail)) => (title, detail, true),
+        let (title, detail, ok, kind, duration_ms) = match result {
+            Err(e) => ("İşlem tamamlanamadı", e, false, NoticeKind::Error, 4000),
+            Ok(Output::Notice(title, detail, kind)) => (title, detail, true, kind, 2600),
             Ok(Output::Picker(img, vr)) => {
                 if let Some((hex, (r, g, b))) = run_color_picker(img, vr, palette) {
                     session.restore();
@@ -573,11 +711,12 @@ impl CaptureController {
                         Ok(Output::Notice(
                             "Renk panoya kopyalandı",
                             format!("{hex} · rgb({r}, {g}, {b})"),
+                            NoticeKind::Color,
                         ))
                     }));
                     return;
                 }
-                ("", "Renk seçimi iptal edildi.".into(), true)
+                ("", "Renk seçimi iptal edildi.".into(), true, NoticeKind::Info, 0)
             }
             Ok(Output::Snip(mode, frame)) => {
                 match run_region_snipper(&self.gfx, frame, palette, &settings, mode) {
@@ -602,11 +741,17 @@ impl CaptureController {
                         }));
                         return;
                     }
-                    Some(SnipResult::Ocr(Ok(n))) => {
-                        ("Metin (OCR)", format!("{n} karakter kopyalandı."), true)
+                    Some(SnipResult::Ocr(Ok(n))) => (
+                        "Metin (OCR)",
+                        format!("{n} karakter kopyalandı."),
+                        true,
+                        NoticeKind::Success,
+                        2600,
+                    ),
+                    Some(SnipResult::Ocr(Err(e))) => {
+                        ("Metin (OCR)", e, false, NoticeKind::Error, 4000)
                     }
-                    Some(SnipResult::Ocr(Err(e))) => ("Metin (OCR)", e, false),
-                    None => ("", "Seçim kapatıldı.".into(), true),
+                    None => ("", "Seçim kapatıldı.".into(), true, NoticeKind::Info, 0),
                 }
             }
             Ok(Output::Raw(img, scale)) => {
@@ -621,6 +766,7 @@ impl CaptureController {
                 recent,
                 detail,
                 ok,
+                shot_id,
             }) => {
                 let shared = Arc::new(image);
                 self.last_image = Some(shared.clone());
@@ -631,15 +777,14 @@ impl CaptureController {
                         d.recent = list;
                     }
                 }
-                (
-                    if ok {
-                        "Ekran görüntüsü alındı"
-                    } else {
-                        "Yakalama uyarısı"
-                    },
-                    detail,
-                    ok,
-                )
+                if !ok {
+                    ("Yakalama uyarısı", detail, false, NoticeKind::Warning, 4000)
+                } else if shot_id.is_some() && self.coordinator.handles_notifications() {
+                    // Smooth Shell already displays Pill::Shot for marked clipboard shots.
+                    ("", detail, true, NoticeKind::Success, 0)
+                } else {
+                    ("Ekran görüntüsü alındı", detail, true, NoticeKind::Success, 2600)
+                }
             }
             Ok(Output::Saved(path, list)) => {
                 let detail = format!(
@@ -651,7 +796,7 @@ impl CaptureController {
                     d.last_saved_path = Some(path);
                     d.recent = list;
                 }
-                ("Dosya", detail, true)
+                ("Dosya", detail, true, NoticeKind::Success, 2600)
             }
             Ok(Output::Preview(img, outcome)) => {
                 if let Some(text) = run_ocr_overlay(&self.gfx, img, outcome, palette) {
@@ -659,14 +804,16 @@ impl CaptureController {
                         "Metin (OCR)",
                         format!("{} karakter kopyalandı.", text.chars().count()),
                         true,
+                        NoticeKind::Success,
+                        2600,
                     )
                 } else {
-                    ("", "OCR seçimi kapatıldı.".into(), true)
+                    ("", "OCR seçimi kapatıldı.".into(), true, NoticeKind::Info, 0)
                 }
             }
         };
         self.session = None;
-        self.status(dash, title, &detail, ok);
+        self.status_kind(dash, title, &detail, ok, kind, duration_ms);
     }
 }
 
@@ -687,6 +834,7 @@ mod tests {
             hotkey: false,
             deadline: Instant::now() + Duration::from_secs(3),
             shown: 3,
+            toast_id: 1,
             cmd: ToolCommand::CaptureFullscreen,
         });
         controller.message(
@@ -751,5 +899,138 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn coordinator_routes_notifications_and_deduplicates_marked_shots() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingCoordinator {
+            notices: Mutex<Vec<(u64, String, String, NoticeKind, u32)>>,
+            cleared: Mutex<Vec<u64>>,
+        }
+        impl CaptureCoordinator for RecordingCoordinator {
+            fn prepare(&self) -> Result<CapturePermit, String> {
+                Ok(CapturePermit::noop())
+            }
+            fn handles_notifications(&self) -> bool {
+                true
+            }
+            fn notify(
+                &self,
+                id: u64,
+                title: &str,
+                detail: &str,
+                kind: NoticeKind,
+                duration_ms: u32,
+            ) -> bool {
+                self.notices.lock().unwrap().push((
+                    id,
+                    title.to_string(),
+                    detail.to_string(),
+                    kind,
+                    duration_ms,
+                ));
+                true
+            }
+            fn clear_toast(&self, id: u64) {
+                self.cleared.lock().unwrap().push(id);
+            }
+        }
+
+        let rt = UiRuntime::new().unwrap();
+        let coord = Arc::new(RecordingCoordinator::default());
+        let mut controller = CaptureController::with_coordinator(&rt.gfx, coord.clone());
+
+        // 1) Direct notify routes to coordinator and never spawns a GlassToast.
+        controller.notify("Metin (OCR)", "42 karakter kopyalandı.");
+        assert!(controller.toast.is_none());
+        assert_eq!(coord.notices.lock().unwrap().len(), 1);
+
+        // 2) Esc-cancelled countdown clears its matching toast id.
+        let timer = unsafe { SetTimer(None, 0, 1000, None) };
+        controller.countdown = Some(Countdown {
+            timer,
+            hotkey: false,
+            deadline: Instant::now() + Duration::from_secs(3),
+            shown: 3,
+            toast_id: 77,
+            cmd: ToolCommand::CaptureFullscreen,
+        });
+        controller.message(
+            &MSG {
+                message: WM_KEYDOWN,
+                wParam: WPARAM(VK_ESCAPE.0 as usize),
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(*coord.cleared.lock().unwrap(), vec![77]);
+        assert!(controller.toast.is_none());
+
+        // 3) Marked clipboard shot with ok=true suppresses duplicate success toast.
+        let before = coord.notices.lock().unwrap().len();
+        controller.palette = Some(ThemeState::from_settings(&Settings::default()).palette);
+        controller.session = Some(Session {
+            _guard: CaptureGuard::acquire().unwrap(),
+            settings: Settings::default(),
+            monitor: None,
+            hidden: None,
+        });
+        controller.job = Some(jobs::spawn(|| {
+            let img = BgraImage::new_solid(4, 4, 0, 0, 0, 255);
+            Ok(Output::Image {
+                thumb: img.clone(),
+                image: img,
+                path: None,
+                recent: None,
+                detail: "4×4 · Panoda".into(),
+                ok: true,
+                shot_id: Some(99),
+            })
+        }));
+        let start = Instant::now();
+        while controller.job.is_some() {
+            controller.poll(None);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert_eq!(coord.notices.lock().unwrap().len(), before);
+        assert!(controller.toast.is_none());
+
+        // 4) Marked clipboard shot with ok=false (e.g. autosave error) still emits Warning.
+        controller.session = Some(Session {
+            _guard: CaptureGuard::acquire().unwrap(),
+            settings: Settings::default(),
+            monitor: None,
+            hidden: None,
+        });
+        controller.job = Some(jobs::spawn(|| {
+            let img = BgraImage::new_solid(4, 4, 0, 0, 0, 255);
+            Ok(Output::Image {
+                thumb: img.clone(),
+                image: img,
+                path: None,
+                recent: None,
+                detail: "4×4 · Kayıt hatası".into(),
+                ok: false,
+                shot_id: Some(100),
+            })
+        }));
+        let start = Instant::now();
+        while controller.job.is_some() {
+            controller.poll(None);
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let notices = coord.notices.lock().unwrap();
+        assert_eq!(notices.len(), before + 1);
+        assert_eq!(notices.last().unwrap().3, NoticeKind::Warning);
+        assert!(controller.toast.is_none());
+
+        drop(notices);
+        drop(controller);
+        rt.shutdown();
     }
 }

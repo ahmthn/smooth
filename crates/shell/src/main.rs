@@ -110,7 +110,9 @@ fn run(trial: bool) {
     let how = app::Run { trial, hands_off: var("SMOOTH_TEST").is_some(), screens };
     if !trial {
         // A copy that did not end properly may have left the taskbar hidden.
-        taskbar::give_back(PATIENCE);
+        if taskbar::hidden() {
+            taskbar::give_back(PATIENCE);
+        }
         guard::start();
     }
     let before = std::panic::take_hook();

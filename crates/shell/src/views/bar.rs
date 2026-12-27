@@ -62,7 +62,13 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, i: Island) -> (f32, f32) {
 }
 pub fn pill_height(st: &State) -> f32 {
     match st.pill() {
-        Pill::Toast => 62.0,
+        Pill::Toast => {
+            if st.toast.as_ref().is_some_and(|t| t.tool_id.is_some()) {
+                PILL_H
+            } else {
+                62.0
+            }
+        }
         _ => PILL_H,
     }
 }
@@ -126,6 +132,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
                         To::Sender => Act::NoteOpen(t.note.id),
                         To::Thread(id) => Act::Agent(id.clone()),
                         To::Update => Act::Open(What::Update),
+                        To::Dismiss => Act::NoteDismiss(0),
                     },
                 )
             }
@@ -655,7 +662,47 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(8.0);
         }
         Pill::Toast => {
-            let Some(Toast { note: n, .. }) = &st.toast else { return };
+            let Some(t) = &st.toast else { return };
+            let n = &t.note;
+            if t.tool_id.is_some() {
+                f.gap(SHOT_GAP);
+                f.add(SHOT_H, |ui, r| {
+                    let b = r.center(SHOT_H, SHOT_H);
+                    if let Some(picked) = t.swatch {
+                        ui.p.fill(b, SHOT_ROUND, picked);
+                        ui.p.stroke(b, SHOT_ROUND, 1.0, c.line);
+                    } else {
+                        let (tint, fg, glyph) = match t.kind {
+                            Some(ultrass_protocol::NoticeKind::Error) => (c.bad.alpha(0.20), c.bad, g::CLOSE),
+                            Some(ultrass_protocol::NoticeKind::Warning) => (c.warn.alpha(0.20), c.warn, g::INFO),
+                            Some(ultrass_protocol::NoticeKind::Countdown) => (c.accent.alpha(0.18), c.accent, g::TIMER),
+                            Some(ultrass_protocol::NoticeKind::Success) => (c.good.alpha(0.18), c.good, g::CHECK),
+                            _ => (c.accent.alpha(0.18), c.accent, g::CAMERA),
+                        };
+                        ui.p.fill(b, SHOT_ROUND, tint);
+                        ui.p.stroke(b, SHOT_ROUND, 1.0, c.line);
+                        ui.p.icon(glyph, b, 16.0, fg);
+                    }
+                });
+                f.gap(11.0);
+                let body = n.body.replace('\n', " · ");
+                let title = if n.title.is_empty() { &n.app } else { &n.title };
+                let w = f.sh.measure(title, 13.0, 600, None).0.max(f.sh.measure(&body, 11.5, 400, None).0).clamp(110.0, 320.0).ceil() + 2.0;
+                f.add(w, |ui, r| {
+                    if body.is_empty() {
+                        ui.text(title, rect(r.x, 0.0, r.w, r.h), 13.0, 600, c.text);
+                    } else {
+                        ui.text(title, rect(r.x, 6.0, r.w, 18.0), 13.0, 600, c.text);
+                        ui.text(&body, rect(r.x, 23.0, r.w, 16.0), 11.5, 400, c.dim);
+                    }
+                });
+                f.gap(8.0);
+                f.add(26.0, |ui, r| {
+                    ui.icon_button(r.center(26.0, 26.0), g::CLOSE, tr("Dismiss"), Act::NoteDismiss(0));
+                });
+                f.gap(8.0);
+                return;
+            }
             f.gap(16.0);
             f.add(32.0, |ui, r| match smooth_core::color::Color::parse(&n.body) {
                 _ if !n.aumid.is_empty() || n.face.is_some() => ui.sender(n, r.center(34.0, 34.0)),
