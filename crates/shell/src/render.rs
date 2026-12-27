@@ -65,14 +65,15 @@ pub fn run(args: &[String]) -> Result<()> {
             };
             return layers(&gfx, staged, icons, &dir, &names, scale);
         }
-        let Some(list) = pick(&mut st, name) else {
+        let Some((ctx, list)) = pick(&mut st, name) else {
             eprintln!("unknown view: {name}");
             std::process::exit(2);
         };
         let out = args.get(1).cloned().unwrap_or("out.png".into());
+        let media_hover = name.starts_with("pill-music-hover");
         // The first pass finds out which pictures are needed.
         for _ in 0..2 {
-            let (w, h, px) = paint(&gfx, &st, &list, scale)?;
+            let (w, h, px) = paint(&gfx, &st, ctx, &list, scale, media_hover)?;
             let wanted: Vec<String> = st.wanted.borrow_mut().drain().collect();
             for k in wanted {
                 let i = crate::icons::load(&k).map(|p| Bitmap::new(p.w, p.h, p.bgra));
@@ -84,11 +85,22 @@ pub fn run(args: &[String]) -> Result<()> {
     }
 }
 
-fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
+fn pick(st: &mut State, name: &str) -> Option<(Ctx, Vec<What>)> {
+    let mut ctx = Ctx { apps: 10, apps_offset: 0, monitor: 1, w: 1920.0, h: 1080.0 };
     let page = |s: &str| Page::ALL.into_iter().find(|p| format!("{p:?}").to_lowercase() == s);
     let island = |s: &str| Island::ALL.iter().copied().find(|i| format!("{i:?}").to_lowercase() == s);
-    Some(vec![match name {
-        "bar" => return Some(vec![]),
+    let view = match name {
+        "bar" => return Some((ctx, vec![])),
+        "apps-first" | "apps-middle" | "apps-last" | "apps-overflow" => {
+            // Show four of the eight tasks populated by demo().
+            ctx.apps = 4;
+            ctx.apps_offset = match name {
+                "apps-first" => 0,
+                "apps-last" => 4,
+                _ => 2,
+            };
+            if name == "apps-overflow" { What::Widget(Island::Apps) } else { What::Island(Island::Apps) }
+        }
         "home" => What::Home,
         "month" => {
             st.month = true;
@@ -184,7 +196,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                     st.cfg.bar.order.retain(|i| !matches!(i, Island::Wallpaper | Island::Github | Island::Ai));
                     st.tasks.retain(|t| matches!(t.id.as_str(), "Microsoft.Windows.Explorer" | "MSEdge" | "Notes"));
                     st.code = None;
-                    return Some(vec![]);
+                    return Some((ctx, vec![]));
                 }
                 "tray-quick" => What::Quick(Quick::Main),
                 _ => What::Quick(Quick::Tray),
@@ -213,11 +225,29 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             Some(("settings", p)) => What::Settings(page(p)?),
             Some(("widget", i)) => What::Widget(island(i)?),
             Some(("pill", mode)) => {
-                if mode != "music" {
+                let is_music = mode == "music" || mode.starts_with("music-");
+                if !is_music {
                     st.track = None;
                 }
                 let soon = Instant::now() + Duration::from_secs(60);
                 match mode {
+                    "music-hover-paused" => {
+                        if let Some(t) = &mut st.track {
+                            t.playing = false;
+                        }
+                        st.events.clear();
+                    }
+                    "music-hover-disabled" => {
+                        if let Some(t) = &mut st.track {
+                            t.can_prev = false;
+                            t.can_next = false;
+                        }
+                    }
+                    "music-hover-long" => {
+                        if let Some(t) = &mut st.track {
+                            t.title = "A Very Long Track Title That Scrolls Across The Pill".into();
+                        }
+                    }
                     "toast" => st.toast = st.notes.first().map(|n| Toast { note: n.clone(), until: soon, to: To::Sender, tool_id: None, kind: None, swatch: None }),
                     "agent" => st.agents = Some(vec![agent("Dark theme for the settings", Phase::Question)]),
                     "agents" => st.agents = Some(vec![agent("Dark theme for the settings", Phase::Working), agent("Release notes", Phase::Working)]),
@@ -237,7 +267,8 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             }
             _ => return None,
         },
-    }])
+    };
+    Some((ctx, vec![view]))
 }
 
 /// Somebody has been copying for a while; the pictures are the ones Windows comes with.
@@ -291,7 +322,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
     for (n, full) in names.iter().enumerate() {
         let (name, value) = full.split_once(':').unwrap_or((full, ""));
         let mut st = demo();
-        let Some(list) = pick(&mut st, name) else {
+        let Some((mut ctx, list)) = pick(&mut st, name) else {
             eprintln!("unknown view: {name}");
             continue;
         };
@@ -310,7 +341,6 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             }
             _ => {}
         }
-        let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
         let whole = list.is_empty();
         let parts: Vec<(What, Rect)> = if whole {
             layout::islands(&st, sh, &mut ctx, None, None, None).into_iter().map(|(i, r)| (What::Island(i), r)).collect()
@@ -402,25 +432,41 @@ fn glass(p: &mut Painter, st: &State, r: Rect, radius: f32) {
 
 /// One view the way the compositor would show it.
 pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
+    view_with(p, st, ctx, w, r, false)
+}
+fn view_with(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect, media_hover: bool) -> Out {
     let mut out = Out::default();
     p.inner(r, |p| {
+        let clip_media = media_hover && *w == What::Island(Island::Pill) && st.pill() == Pill::Media;
+        if clip_media {
+            p.clip(rect(0.0, 0.0, views::bar::MEDIA_CLIP_X, r.h));
+        }
         let mut ui = Ui::new(p, st, ctx);
         views::draw(&mut ui, w);
         out = ui.out;
+        if clip_media {
+            p.unclip();
+        }
         if let Some((r, q)) = out.ring {
             p.stroke(r, q, 2.0, st.pal.accent);
         }
         for s in &out.sprites {
             draw_sprite(p, &st.pal, &s.draw, s.r);
         }
-        if let Some((r, c)) = out.wave {
-            for i in 0..5 {
-                let h = r.h * [0.45, 0.8, 1.0, 0.6, 0.3][i];
-                p.fill(rect(r.x + i as f32 * 5.6, r.cy() - h / 2.0, 3.4, h), 1.7, c);
+        if clip_media {
+            if let Some(spec) = out.media_controls {
+                views::bar::draw_media_controls(p, &st.pal, spec.r, &spec);
             }
-        }
-        if let Some((r, t, s)) = &out.marquee {
-            p.text(t, *r, *s);
+        } else {
+            if let Some((r, c)) = out.wave {
+                for i in 0..5 {
+                    let h = r.h * [0.45, 0.8, 1.0, 0.6, 0.3][i];
+                    p.fill(rect(r.x + i as f32 * 5.6, r.cy() - h / 2.0, 3.4, h), 1.7, c);
+                }
+            }
+            if let Some((r, t, s)) = &out.marquee {
+                p.text(t, *r, *s);
+            }
         }
         if let Some(r) = out.caret {
             p.fill(r, 0.8, st.pal.accent);
@@ -446,9 +492,8 @@ pub fn view(p: &mut Painter, st: &State, ctx: Ctx, w: &What, r: Rect) -> Out {
     });
     out
 }
-fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u32, Vec<u8>)> {
+fn paint(gfx: &Rc<Gfx>, st: &State, mut ctx: Ctx, list: &[What], scale: f32, media_hover: bool) -> Result<(u32, u32, Vec<u8>)> {
     let sh = &gfx.shared;
-    let mut ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
     let (w, h) = match list.first() {
         None => (1920.0, 130.0),
         Some(x) => {
@@ -478,7 +523,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
                 glass(p, st, r, views::radius(x, r.h));
-                view(p, st, ctx, x, r);
+                view_with(p, st, ctx, x, r, media_hover);
             }
         }
     })?;

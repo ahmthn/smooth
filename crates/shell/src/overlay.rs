@@ -189,6 +189,8 @@ pub struct Overlay {
     capture_suspended: bool,
     /// Tracks which island was held on the previous refresh so its lift is cleanly reset on drop/cancel.
     last_held_island: Option<Island>,
+    /// Per-monitor accumulated wheel delta for scrolling overflow apps in `Island::Apps`.
+    pub apps_wheel: i32,
     hide_at: Option<Instant>,
 }
 
@@ -214,7 +216,7 @@ impl Overlay {
         root.Children()?.InsertAtTop(&bars)?;
         root.Children()?.InsertAtTop(&panels)?;
         let o = Overlay {
-            ctx: Ctx { apps: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
+            ctx: Ctx { apps: 0, apps_offset: 0, monitor: m.id, w: m.w as f32 / scale, h: m.h as f32 / scale },
             m: m.clone(),
             scale,
             show,
@@ -251,6 +253,7 @@ impl Overlay {
             vanished: false,
             capture_suspended: false,
             last_held_island: None,
+            apps_wheel: 0,
             hide_at: None,
         };
         win::visible(show, true);
@@ -329,7 +332,12 @@ impl Overlay {
         let mine_held = shown.held.as_ref().filter(|h| h.monitor == self.m.id);
         let prev_held = std::mem::replace(&mut self.last_held_island, mine_held.map(|h| h.island));
         let order_override = mine_held.map(|h| h.order.as_slice());
+        let prev_apps = (self.ctx.apps, self.ctx.apps_offset);
         let mut places = layout::islands(st, &sh, &mut self.ctx, grown, order_override, mine_held.map(|h| h.island));
+        let dirty = if (self.ctx.apps, self.ctx.apps_offset) != prev_apps { dirty | crate::views::topic::APPS } else { dirty };
+        if self.ctx.apps_offset == 0 && st.tasks.len() <= self.ctx.apps {
+            self.apps_wheel = 0;
+        }
         // Adding a pin changes the width of the whole bar. Keep the switches under the pointer.
         if matches!(panel.as_ref().map(|p| &p.what), Some(What::Quick(Quick::Tray))) {
             let old = self.surface(Slot::Bar(Island::Status)).filter(|s| s.what == What::Quick(Quick::Tray));
@@ -829,6 +837,8 @@ impl Overlay {
             let alone = side == Side::Pill;
             self.unseen |= !was.shows(Island::Pill) && self.alone != alone;
             self.alone = alone;
+        } else {
+            let _ = self.with(st, motion, Slot::Bar(Island::Pill), |cx, s| s.page.set_media_controls(cx, false));
         }
         let desktop_on = ((side == Side::Here) != (was == Side::Here)).then_some(side == Side::Here);
         let time = self.carry(st, motion, from, |i| Some(side.shows(i)).filter(|on| *on != was.shows(i)), desktop_on);

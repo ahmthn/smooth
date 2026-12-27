@@ -471,7 +471,6 @@ impl App {
                 let _ = s.refresh(&self.st, self.motion, &self.shown, topic::ALL);
             }
         }
-        let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         self.take_off();
         if std::mem::take(&mut self.reveal) {
             if let Some((n, slot)) = self.front() {
@@ -481,6 +480,15 @@ impl App {
                 });
             }
         }
+        self.load_wanted_icons();
+        self.check_focus();
+        self.demand();
+        crate::uia::publish(self);
+    }
+
+    /// Queue background loads for any icons requested during painting.
+    pub fn load_wanted_icons(&mut self) {
+        let wanted: Vec<String> = self.st.wanted.borrow_mut().drain().collect();
         if !wanted.is_empty() {
             self.thin_out();
         }
@@ -490,9 +498,6 @@ impl App {
                 self.to.loader.load(k);
             }
         }
-        self.check_focus();
-        self.demand();
-        crate::uia::publish(self);
     }
 
     /// Start and stop whatever costs something, depending on what is on show.

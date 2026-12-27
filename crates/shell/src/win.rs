@@ -29,7 +29,8 @@ pub enum Ev {
     Release(isize, Button, i32, i32),
     /// The mouse was taken away in the middle of a drag.
     Lost,
-    Wheel(isize, i32, i32, i32),
+    /// `(window, delta, x, y, horizontal, ctrl_or_shift_held)`.
+    Wheel(isize, i32, i32, i32, bool, bool),
     Key(u16),
     Char(char),
     Active(isize, bool),
@@ -161,10 +162,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
                 WATCHED.set(0);
                 push(Ev::Lost);
             }
-            WM_MOUSEWHEEL => {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 let mut p = POINT { x, y };
                 let _ = ScreenToClient(h, &mut p);
-                push(Ev::Wheel(me, (w.0 >> 16) as i16 as i32, p.x, p.y));
+                const MK_SHIFT_MASK: usize = 0x0004;
+                const MK_CONTROL_MASK: usize = 0x0008;
+                let modified = (w.0 & (MK_SHIFT_MASK | MK_CONTROL_MASK)) != 0;
+                push(Ev::Wheel(me, (w.0 >> 16) as i16 as i32, p.x, p.y, m == WM_MOUSEHWHEEL, modified));
             }
             WM_SETCURSOR => {
                 if let Ok(c) = LoadCursorW(None, cursor_resource(CURSOR.get())) {

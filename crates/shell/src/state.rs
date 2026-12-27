@@ -14,6 +14,7 @@ use smooth_core::tasks::Task;
 use smooth_core::usage::Plan;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -576,11 +577,11 @@ impl State {
         b.all_screens && (b.apps_on == AppsOn::Own || b.apps_on == AppsOn::MainAndOwn && monitor != self.main)
     }
     /// The app buttons of one screen.
-    pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
+    pub fn tasks_on(&self, monitor: isize) -> Cow<'_, [Task]> {
         if !self.own_only(monitor) {
-            return self.tasks.clone();
+            return Cow::Borrowed(&self.tasks);
         }
-        smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor))
+        Cow::Owned(smooth_core::tasks::only(&self.tasks, monitor == self.main, |h| self.wins.iter().any(|w| w.hwnd == h && w.monitor == monitor)))
     }
     /// The windows an app button of that screen stands for, front to back. If they are all elsewhere, those.
     pub fn windows_on(&self, id: &str, monitor: isize) -> Vec<&os::wins::Win> {
@@ -683,6 +684,8 @@ mod tests {
         let windows = |st: &State, id, m| st.windows_on(id, m).iter().map(|w| w.hwnd).collect::<Vec<_>>();
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "pin0 a2 b1".into()));
         st.cfg.bar.apps_on = AppsOn::MainAndOwn;
+        assert!(matches!(st.tasks_on(1), Cow::Borrowed(_)));
+        assert!(matches!(st.tasks_on(2), Cow::Owned(_)));
         assert_eq!((shown(&st, 1), shown(&st, 2)), ("pin0 a2 b1".into(), "a1".into()));
         assert_eq!((windows(&st, "a", 1), windows(&st, "a", 2)), (vec![10, 11], vec![11]));
         assert_eq!(windows(&st, "b", 2), [12], "better the one elsewhere than a second one");

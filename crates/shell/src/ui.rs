@@ -153,6 +153,18 @@ impl PartialEq for Drawn {
     }
 }
 
+/// Hover transport controls declared for `Pill::Media`; painted once into a cached layer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaControlsSpec {
+    /// Controls layer bounds in DIPs inside the pill (full pill height, centred right of cover).
+    pub r: Rect,
+    /// Right edge of the cover area in DIPs; `chrome` is clipped here while controls are visible.
+    pub clip_x: f32,
+    pub playing: bool,
+    pub can_prev: bool,
+    pub can_next: bool,
+}
+
 /// Everything a view declares besides what it paints.
 #[derive(Default, Clone)]
 pub struct Out {
@@ -164,6 +176,7 @@ pub struct Out {
     pub ring: Option<(Rect, f32)>,
     pub sprites: Vec<Sprite>,
     pub wave: Option<(Rect, Color)>,
+    pub media_controls: Option<MediaControlsSpec>,
     pub thumbs: Vec<(isize, Rect)>,
     /// Text too long for its place: it scrolls by.
     pub marquee: Option<(Rect, String, TextStyle)>,
@@ -184,9 +197,25 @@ pub struct Ui<'a, 'p> {
 pub struct Ctx {
     /// How many app buttons fit in the bar.
     pub apps: usize,
+    /// Index of the first visible app on this screen.
+    pub apps_offset: usize,
     pub monitor: isize,
     pub w: f32,
     pub h: f32,
+}
+
+/// The visible range, keeping the last page full even after tasks close.
+pub fn apps_window(total: usize, apps: usize, offset: usize) -> (usize, usize) {
+    let visible = total.min(apps);
+    let max_offset = if visible == 0 { 0 } else { total.saturating_sub(visible) };
+    let start = offset.min(max_offset);
+    (start, start + visible)
+}
+
+impl Ctx {
+    pub fn apps_window(&self, total: usize) -> (usize, usize) {
+        apps_window(total, self.apps, self.apps_offset)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

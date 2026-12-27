@@ -35,7 +35,9 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             Island::ScreenTime => (350.0, PAD * 2.0 + 40.0 + 60.0 + 118.0 + 8.0 + 6.0 * 38.0),
             Island::Wallpaper => (440.0, 460.0f32.min(max)),
             Island::Apps => {
-                let n = st.tasks_on(ctx.monitor).len().saturating_sub(ctx.apps).max(1);
+                let tasks = st.tasks_on(ctx.monitor);
+                let (start, end) = ctx.apps_window(tasks.len());
+                let n = tasks.len().saturating_sub(end - start).max(1);
                 (n.min(5) as f32 * 84.0 + 24.0, (n.div_ceil(5) as f32 * 86.0 + 24.0).min(max))
             }
             _ => (300.0, 200.0),
@@ -143,8 +145,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
         }
         Island::Apps => {
             let tasks = st.tasks_on(ui.ctx.monitor);
-            let rest = &tasks[ui.ctx.apps.min(tasks.len())..];
-            for (n, t) in rest.iter().enumerate() {
+            let (start, end) = ui.ctx.apps_window(tasks.len());
+            for (n, t) in overflow_apps(&tasks, start, end).enumerate() {
                 let r = rect(12.0 + (n % 5) as f32 * 84.0, 12.0 + (n / 5) as f32 * 86.0, 84.0, 86.0).inset(2.0, 2.0);
                 let name = st.app_name(&t.id);
                 let s = ui.spot(r, &name, 14.0, Act::App(t.id.clone()));
@@ -606,9 +608,21 @@ mod tests {
     }
 
     #[test]
+    fn apps_overflow_skips_visible_slice_and_keeps_both_sides_in_order() {
+        let mut st = example();
+        st.tasks = (0..8).map(|i| smooth_core::tasks::Task { id: i.to_string(), windows: vec![], pinned: true }).collect();
+        let ctx = Ctx { w: 1366.0, h: 768.0, monitor: 1, apps: 4, apps_offset: 2 };
+        let tasks = st.tasks_on(ctx.monitor);
+        let (start, end) = ctx.apps_window(tasks.len());
+        let ids: Vec<_> = overflow_apps(&tasks, start, end).map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["0", "1", "6", "7"]);
+        assert_eq!(size(&st, ctx, &What::Widget(Island::Apps)), (360.0, 110.0));
+    }
+
+    #[test]
     fn preview_reserves_one_row_per_app_and_respects_screen_height() {
         let mut st = example();
-        let mut ctx = Ctx { w: 1366.0, h: 768.0, monitor: 1, apps: 1 };
+        let mut ctx = Ctx { w: 1366.0, h: 768.0, monitor: 1, apps: 1, apps_offset: 0 };
         let what = What::Windows("Player".into());
         let height = size(&st, ctx, &what).1;
         st.cfg.home.media = false;

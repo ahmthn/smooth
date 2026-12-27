@@ -1,7 +1,7 @@
 //! A piece of glass together with what is in it. Painting happens only here; everything that
 //! moves is handed to the compositor.
 use crate::state::{Field, State, What};
-use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
+use crate::ui::{draw_sprite, Ctx, Drawn, MediaControlsSpec, Out, Spot, Sprite, Ui};
 use crate::views;
 use smooth_compose::glass::{fade, go, scale, zoom};
 use smooth_compose::parts::{glide, soft_edges, Caret, Frame, Lens, Marquee, Wave};
@@ -224,6 +224,17 @@ pub enum Poke {
 pub const LEAP: f32 = 15.0;
 pub const STEP: f32 = 6.0;
 
+struct MediaControls {
+    layer: Layer,
+    clip: InsetClip,
+    spec: MediaControlsSpec,
+    dark: bool,
+    text: Color,
+    dim: Color,
+    scale: f32,
+    spots: [Spot; 3],
+}
+
 /// One content of the glass. Another panel is a new page fading in; another list under the
 /// same chrome keeps this page and cross-fades only the list.
 pub struct Page {
@@ -238,6 +249,8 @@ pub struct Page {
     caret: Option<Caret>,
     wave: Option<(Rect, Color, Wave)>,
     marquee: Option<(Rect, String, Marquee)>,
+    media_controls: Option<MediaControls>,
+    media_hover: bool,
     sprites: HashMap<String, Live>,
     /// On their way out: from where to take them, and when.
     gone: Vec<(ContainerVisual, Visual, Instant)>,
@@ -267,6 +280,8 @@ impl Page {
             caret: None,
             wave: None,
             marquee: None,
+            media_controls: None,
+            media_hover: false,
             sprites: HashMap::new(),
             gone: vec![],
             turned: false,
@@ -412,6 +427,49 @@ impl Page {
                 if let Some(m) = self.marquee.take() {
                     self.drop_part(&m.2.visual);
                 }
+            }
+        }
+        match self.out.media_controls {
+            Some(spec) => {
+                let r = px(spec.r, k);
+                if self.media_controls.is_none() {
+                    let layer = cx.gfx.layer()?;
+                    layer.visual.SetOpacity(0.0)?;
+                    kids.InsertAbove(&layer.visual, &self.chrome.visual)?;
+                    let clip = cx.gfx.compositor.CreateInsetClip()?;
+                    self.chrome.visual.SetClip(&clip)?;
+                    layer.paint(spec.r.w, spec.r.h, k, |p| views::bar::draw_media_controls(p, pal, p.area(), &spec))?;
+                    layer.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+                    self.media_controls = Some(MediaControls {
+                        layer,
+                        clip,
+                        spec,
+                        dark: pal.dark,
+                        text: pal.text,
+                        dim: pal.dim,
+                        scale: k,
+                        spots: views::bar::media_control_spots(&spec),
+                    });
+                } else if let Some(mc) = &mut self.media_controls {
+                    if mc.spec != spec || mc.dark != pal.dark || mc.text != pal.text || mc.dim != pal.dim || mc.scale != k || mc.layer.stale() {
+                        mc.layer.paint(spec.r.w, spec.r.h, k, |p| views::bar::draw_media_controls(p, pal, p.area(), &spec))?;
+                        mc.layer.visual.SetOffset(Vector3 { X: r.x, Y: r.y, Z: 0.0 })?;
+                        mc.spec = spec;
+                        mc.dark = pal.dark;
+                        mc.text = pal.text;
+                        mc.dim = pal.dim;
+                        mc.scale = k;
+                        mc.spots = views::bar::media_control_spots(&spec);
+                    }
+                }
+                self.apply_media_hover(cx, Duration::ZERO)?;
+            }
+            None => {
+                if let Some(mc) = self.media_controls.take() {
+                    self.drop_part(&mc.layer.visual);
+                    let _ = self.chrome.visual.SetClip(None);
+                }
+                self.media_hover = false;
             }
         }
         match self.out.caret {
@@ -609,7 +667,7 @@ impl Page {
         // Above what is painted, below what moves.
         let (host, above, x, y): (_, Visual, _, _) = match (p, &self.body) {
             (Place::Body(_), Some(b)) => (b.scroller.clone(), b.hover.visual.cast()?, x - b.area.x, y - b.area.y + b.scroll),
-            _ => (self.root.clone(), self.chrome.visual.cast()?, x, y),
+            _ => (self.root.clone(), self.content_top()?, x, y),
         };
         let v = play::bloom(cx.gfx, px(r, k), q * k, (x * k, y * k), light, time)?;
         host.Children()?.InsertAbove(&v, &above)?;
@@ -617,7 +675,61 @@ impl Page {
         Ok(())
     }
 
+    fn content_top(&self) -> Result<Visual> {
+        match &self.media_controls {
+            Some(mc) => mc.layer.visual.cast(),
+            None => self.chrome.visual.cast(),
+        }
+    }
+
+    fn apply_media_hover(&self, cx: &Cx, time: Duration) -> Result<()> {
+        let Some(mc) = &self.media_controls else { return Ok(()) };
+        if self.media_hover {
+            mc.clip.SetRightInset((self.size.w - mc.spec.clip_x * cx.scale).max(0.0))?;
+            if let Some(w) = &self.wave {
+                fade(&w.2.visual, None, 0.0, Duration::ZERO, Duration::ZERO)?;
+            }
+            if let Some(m) = &self.marquee {
+                fade(&m.2.visual, None, 0.0, Duration::ZERO, Duration::ZERO)?;
+            }
+            fade(&mc.layer.visual, (!time.is_zero()).then_some(0.0), 1.0, time, Duration::ZERO)?;
+        } else {
+            fade(&mc.layer.visual, None, 0.0, Duration::ZERO, Duration::ZERO)?;
+            mc.clip.SetRightInset(0.0)?;
+            if let Some(w) = &self.wave {
+                fade(&w.2.visual, (!time.is_zero()).then_some(0.0), 1.0, time, Duration::ZERO)?;
+            }
+            if let Some(m) = &self.marquee {
+                fade(&m.2.visual, (!time.is_zero()).then_some(0.0), 1.0, time, Duration::ZERO)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Show or hide the cached hover media transport controls without repainting or reflowing.
+    pub fn set_media_controls(&mut self, cx: &Cx, show: bool) -> Result<bool> {
+        let want = show && self.media_controls.is_some();
+        if self.media_hover == want {
+            return Ok(false);
+        }
+        self.media_hover = want;
+        self.apply_media_hover(cx, cx.motion.content_in().mul_f32(0.6))?;
+        if !want && cx.st.track.as_ref().is_some_and(|t| t.playing) {
+            if let Some(w) = &self.wave {
+                let _ = w.2.set(&cx.st.levels, Duration::from_millis(80));
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn media_controls_active(&self) -> bool {
+        self.media_hover && self.media_controls.is_some()
+    }
+
     pub fn levels(&self, v: &[f32; 5], time: Duration) {
+        if self.media_hover {
+            return;
+        }
         if let Some(w) = &self.wave {
             let _ = w.2.set(v, time);
         }
@@ -632,11 +744,26 @@ impl Page {
             let (bx, by) = (x - b.area.x, y - b.area.y + b.scroll);
             return b.out.spots.iter().rposition(|s| s.r.contains(bx, by)).map(Place::Body);
         }
+        if self.media_hover {
+            if let Some(mc) = &self.media_controls {
+                if let Some(i) = mc.spots.iter().rposition(|s| s.r.contains(x, y)) {
+                    return Some(Place::Chrome(self.out.spots.len() + i));
+                }
+            }
+        }
         self.out.spots.iter().rposition(|s| s.r.contains(x, y)).map(Place::Chrome)
     }
     pub fn spot(&self, p: Place) -> Option<&Spot> {
         match p {
-            Place::Chrome(i) => self.out.spots.get(i),
+            Place::Chrome(i) => {
+                if i < self.out.spots.len() {
+                    self.out.spots.get(i)
+                } else if self.media_hover {
+                    self.media_controls.as_ref()?.spots.get(i - self.out.spots.len())
+                } else {
+                    None
+                }
+            }
             Place::Body(i) => self.body.as_ref()?.out.spots.get(i),
         }
     }
@@ -654,9 +781,10 @@ impl Page {
     }
     /// All places in reading order: what is above the scrolled part, the part itself, the rest.
     pub fn order(&self) -> Vec<Place> {
-        let chrome = (0..self.out.spots.len()).map(Place::Chrome);
+        let extra = if self.media_hover { self.media_controls.as_ref().map_or(0, |m| m.spots.len()) } else { 0 };
+        let chrome = (0..self.out.spots.len() + extra).map(Place::Chrome);
         let Some(b) = &self.body else { return chrome.collect() };
-        let (top, bottom): (Vec<_>, Vec<_>) = chrome.partition(|p| matches!(p, Place::Chrome(i) if self.out.spots[*i].r.y < b.area.y));
+        let (top, bottom): (Vec<_>, Vec<_>) = chrome.partition(|p| self.spot(*p).is_some_and(|s| s.r.y < b.area.y));
         top.into_iter().chain((0..b.out.spots.len()).map(Place::Body)).chain(bottom).collect()
     }
     /// The place of a field's text on the page and the size of its letters.
@@ -690,7 +818,7 @@ impl Page {
             Some((Place::Chrome(_), r, q)) => {
                 if self.hover.is_none() {
                     let f = Frame::new(cx.gfx, (self.size.w, self.size.h), 0.0, cx.st.pal.glow)?;
-                    self.root.Children()?.InsertAbove(&f.visual, &self.chrome.visual)?;
+                    self.root.Children()?.InsertAbove(&f.visual, &self.content_top()?)?;
                     self.hover = Some(f);
                 }
                 let f = self.hover.as_ref().unwrap();
@@ -831,6 +959,7 @@ impl Surface {
             self.page.paint(cx, &self.glass, what, r, true)?;
         } else if change == views::Change::Page {
             self.key = key;
+            let keep_media_hover = self.page.media_hover && *what == What::Island(smooth_core::config::Island::Pill);
             let ring = self.page.ring.as_ref().and_then(|f| f.at());
             let mut next = Page::new(cx, &self.glass)?;
             // The selection frame crosses over from the old page.
@@ -844,6 +973,10 @@ impl Surface {
                 next.ring = Some(f);
             }
             next.paint(cx, &self.glass, what, r, false)?;
+            if keep_media_hover && next.media_controls.is_some() {
+                next.media_hover = true;
+                next.apply_media_hover(cx, Duration::ZERO)?;
+            }
             let (out, into) = (cx.motion.content_out(), cx.motion.content_in());
             if !into.is_zero() {
                 let (ax, ay) = self.glass.anchor();
@@ -863,6 +996,10 @@ impl Surface {
         self.rect = r;
         self.glass.move_to(self.shape(cx, r), spring)
     }
+    /// Repaint the current page at its existing geometry without reflowing or animating the glass.
+    pub fn repaint_in_place(&mut self, cx: &Cx) -> Result<()> {
+        self.page.paint(cx, &self.glass, &self.what, self.rect, false)
+    }
     /// Colours or sizes changed: start over, without a transition.
     pub fn redo(&mut self, cx: &Cx, style: &GlassStyle) -> Result<()> {
         self.glass.style(style, &cx.st.pal)?;
@@ -871,6 +1008,10 @@ impl Surface {
         }
         let mut next = Page::new(cx, &self.glass)?;
         next.paint(cx, &self.glass, &self.what, self.rect, false)?;
+        if self.page.media_hover && next.media_controls.is_some() {
+            next.media_hover = true;
+            next.apply_media_hover(cx, Duration::ZERO)?;
+        }
         if let (Some(b), Some(old)) = (&mut next.body, &self.page.body) {
             b.resume(cx, &self.what, old.scroll)?;
         }

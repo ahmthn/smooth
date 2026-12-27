@@ -3,6 +3,18 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.6.1
+
+### New
+
+- Hovering over the media pill now reveals Previous, Play/Pause, and Next controls in place without resizing the pill or shifting neighbour islands.
+- Mouse-wheel scrolling (vertical and horizontal) on the Apps island now cycles smoothly through overflow apps while keeping the Start and "More apps" buttons fixed and highlighting off-screen alerts on both sides.
+
+### Better
+
+- Media pill hover controls use a cached WinRT Composition layer with zero hover repaints and preserve WASAPI audio loopback without restarting the equalizer stream.
+- Apps island scrolling uses targeted in-place repaints with zero-copy `Cow` task slices and per-monitor scroll offsets.
+
 ## 0.6.0
 
 ### New

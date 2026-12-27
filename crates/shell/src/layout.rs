@@ -46,6 +46,7 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
         let Some(out) = items.iter().filter(|i| !i.kind.fixed() && keep_visible != Some(i.kind)).max_by_key(|i| far(i)).map(|i| i.kind) else { break };
         items.retain(|i| i.kind != out);
     }
+    ctx.apps_offset = ctx.apps_window(n).0;
     for i in items.iter_mut().filter(|i| i.kind == Island::Apps) {
         i.w = bar::size(st, sh, *ctx, Island::Apps).0;
     }
@@ -112,11 +113,31 @@ mod tests {
     use smooth_compose::Gfx;
     fn screen(w: f32, h: f32) -> (Ctx, State) {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, lang: smooth_core::i18n::Locale::En, accent: None };
-        (Ctx { apps: 0, monitor: 0, w, h }, State::new(Default::default(), look))
+        (Ctx { apps: 0, apps_offset: 0, monitor: 0, w, h }, State::new(Default::default(), look))
     }
     fn shared() -> Shared {
         Gfx::fonts().unwrap()
     }
+    #[test]
+    fn apps_offset_clamps_as_tasks_and_capacity_change() {
+        let sh = shared();
+        let (mut ctx, mut st) = screen(0.0, 768.0);
+        st.cfg.bar.order = vec![Island::Apps];
+        st.tasks = (0..10).map(|i| smooth_core::tasks::Task { id: i.to_string(), windows: vec![], pinned: true }).collect();
+        ctx.apps_offset = 6;
+        // Leave space for Start, then the indicated number of slots including More.
+        for (total, slots, visible, offset) in [(10, 5, 4, 6), (8, 5, 4, 4), (8, 7, 6, 2), (8, 8, 8, 0)] {
+            st.tasks.truncate(total);
+            ctx.w = DESKTOP_RESERVE * 2.0 + 10.0 + bar::SLOT * (1 + slots) as f32;
+            islands(&st, &sh, &mut ctx, None, None, None);
+            assert_eq!((ctx.apps, ctx.apps_offset), (visible, offset));
+        }
+        ctx.apps_offset = usize::MAX;
+        ctx.w = DESKTOP_RESERVE * 2.0 + 10.0 + 2.0 * bar::SLOT;
+        islands(&st, &sh, &mut ctx, None, None, None);
+        assert_eq!((ctx.apps, ctx.apps_offset), (0, 0));
+    }
+
     #[test]
     fn tray_only_takes_space_for_visible_pins() {
         let sh = shared();

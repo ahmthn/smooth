@@ -4,7 +4,7 @@ use crate::app::{App, Tick};
 use crate::overlay::{Cargo, HeldIsland, Panel, Side, Slot};
 use crate::state::*;
 use crate::surface::{Place, Poke};
-use crate::ui::Role;
+use crate::ui::{Role, Spot};
 use crate::uia::Ask;
 use crate::views::topic;
 use crate::win::{self, Button, CursorKind, Ev};
@@ -27,6 +27,7 @@ pub enum Grab {
         slot: Slot,
         place: Place,
         label: String,
+        media_cmd: Option<smooth_platform::media::Cmd>,
         button: Button,
         x: f32,
         y: f32,
@@ -103,6 +104,46 @@ fn reorder_islands_preserving_hidden(full_order: &[Island], visible_centres: &[(
     order
 }
 
+fn pill_media_release_matches(expected_cmd: Option<smooth_platform::media::Cmd>, expected_label: &str, spot: &Spot) -> bool {
+    match expected_cmd {
+        Some(cmd) => matches!(&spot.act, Act::Media(c) if *c == cmd),
+        None => spot.label == expected_label,
+    }
+}
+
+/// Accumulate wheel delta and advance the overflow window on `Island::Apps` by full 120-unit notches.
+/// Vertical wheel down (`delta < 0`) and horizontal wheel right (`delta > 0`) move the window right.
+fn step_apps_scroll(wheel: &mut i32, offset: usize, total: usize, visible: usize, delta: i32, horizontal: bool) -> Option<usize> {
+    let max_offset = if visible == 0 { 0 } else { total.saturating_sub(visible) };
+    if max_offset == 0 {
+        *wheel = 0;
+        return None;
+    }
+    let eff = if horizontal { delta } else { -delta };
+    if eff == 0 {
+        return None;
+    }
+    if (*wheel > 0 && eff < 0) || (*wheel < 0 && eff > 0) {
+        *wheel = 0;
+    }
+    *wheel += eff;
+    let steps = *wheel / 120;
+    if steps == 0 {
+        return None;
+    }
+    *wheel -= steps * 120;
+    let cur = offset.min(max_offset);
+    let next = (cur as isize + steps as isize).clamp(0, max_offset as isize) as usize;
+    if next == cur {
+        *wheel = 0;
+        return None;
+    }
+    if next == 0 || next == max_offset {
+        *wheel = 0;
+    }
+    Some(next)
+}
+
 impl App {
     fn index(&self, win: isize) -> Option<usize> {
         self.screens.iter().position(|s| s.input == win)
@@ -123,7 +164,7 @@ impl App {
             Ev::Release(h, b, x, y) => self.release(h, b, x, y),
             // Letting go ourselves also reports this, perhaps after the next press.
             Ev::Lost if !win::captured() => self.let_go(),
-            Ev::Wheel(h, d, x, y) => self.wheel(h, d, x, y),
+            Ev::Wheel(h, d, x, y, horizontal, modified) => self.wheel(h, d, x, y, horizontal, modified),
             Ev::Key(k) => self.key_down(k),
             Ev::Char(c) => self.typed(c),
             _ => {}
@@ -290,14 +331,54 @@ impl App {
         }
     }
 
+    fn wants_media_controls(&self, n: usize) -> bool {
+        matches!(self.grab, Grab::None | Grab::Press { slot: Slot::Bar(Island::Pill), .. })
+            && self.shown.menu.is_none()
+            && self.shown.held.is_none()
+            && !self.shown.panel.as_ref().is_some_and(|p| p.monitor == self.screens[n].m.id && p.what == What::Home)
+            && self.st.pill() == Pill::Media
+            && self.screens[n].side.shows(Island::Pill)
+            && self.screens[n].surface(Slot::Bar(Island::Pill)).is_some_and(|s| s.what == What::Island(Island::Pill))
+    }
+
+    pub fn set_pill_media_hover(&mut self, n: usize, on: bool) -> bool {
+        let want = on && self.wants_media_controls(n);
+        self.screens[n]
+            .with(&self.st, self.motion, Slot::Bar(Island::Pill), |cx, s| s.page.set_media_controls(cx, want))
+            .and_then(|r| r.ok())
+            .unwrap_or(false)
+    }
+
+    pub fn clear_pill_media_hover(&mut self) -> bool {
+        let mut changed = false;
+        for n in 0..self.screens.len() {
+            changed |= self.set_pill_media_hover(n, false);
+        }
+        changed
+    }
+
     /// The pointer is at a point of screen `n`, or has left it.
     pub fn point(&mut self, n: usize, at: Option<(f32, f32)>) {
         let win = self.screens[n].input;
-        let hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
+        let mut hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
+        let over_pill = self.wants_media_controls(n) && matches!(hit, Some((_, Slot::Bar(Island::Pill), _)));
+        let mut media_changed = false;
+        if let Some((w, Slot::Bar(Island::Pill), _)) = self.hover.filter(|h| h.0 != win) {
+            if let Some(k) = self.index(w) {
+                media_changed |= self.set_pill_media_hover(k, false);
+            }
+        }
+        media_changed |= self.set_pill_media_hover(n, over_pill);
+        if media_changed {
+            hit = at.and_then(|(x, y)| self.screens[n].hit(&self.st, x, y)).map(|(s, p)| (win, s, p));
+        }
         self.pointer = at.map(|(x, y)| (win, x, y));
         self.check_panel_hover();
         let over_apps = matches!(hit, Some((_, Slot::Bar(Island::Apps), _)));
         if hit == self.hover {
+            if media_changed {
+                crate::uia::publish(self);
+            }
             if let (true, Some((x, _))) = (over_apps, at) {
                 self.screens[n].lens_to(x);
             }
@@ -312,6 +393,7 @@ impl App {
                     self.screens[k].lift(&self.st, i, false, self.motion);
                 }
                 if slot == Slot::Bar(Island::Apps) {
+                    self.screens[k].apps_wheel = 0;
                     self.screens[k].magnify(None, self.motion);
                 }
             }
@@ -337,6 +419,9 @@ impl App {
             }
         }
         self.previews(hit, spot.map(|s| (s.act, s.tip)));
+        if media_changed {
+            crate::uia::publish(self);
+        }
     }
 
     /// Tooltips, and pictures of an app's windows when pointing at it.
@@ -476,11 +561,18 @@ impl App {
                 Grab::Text(*f, slot)
             }
             _ => {
-                if button == Button::Left && matches!(slot, Slot::Bar(_)) {
+                let media_btn = slot == Slot::Bar(Island::Pill)
+                    && matches!(place, Place::Chrome(i) if i > 0)
+                    && self.screens[n].surface(slot).is_some_and(|s| s.page.media_controls_active());
+                if media_btn && button == Button::Left && matches!(spot.act, Act::None) {
+                    win::capture(None);
+                    return;
+                }
+                if button == Button::Left && matches!(slot, Slot::Bar(_)) && !media_btn {
                     self.squeeze(n, slot, true);
                 }
                 self.feel(n, slot, place, Some((x, y)));
-                if let (true, Slot::Bar(island), None) = (island_eligible, slot, spot.take) {
+                if let (true, Slot::Bar(island), None, false) = (island_eligible, slot, spot.take, media_btn) {
                     self.after(Tick::IslandHold, ISLAND_HOLD_MS);
                     Grab::IslandPending {
                         win: h,
@@ -493,7 +585,11 @@ impl App {
                         deadline: Instant::now() + Duration::from_millis(ISLAND_HOLD_MS),
                     }
                 } else {
-                    Grab::Press { win: h, slot, place, label: spot.label.clone(), button, x, y, drag: spot.drag.clone(), take: spot.take }
+                    let media_cmd = match spot.act {
+                        Act::Media(c) if media_btn => Some(c),
+                        _ => None,
+                    };
+                    Grab::Press { win: h, slot, place, label: spot.label.clone(), media_cmd, button, x, y, drag: spot.drag.clone(), take: spot.take }
                 }
             }
         };
@@ -532,13 +628,15 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, button: b, .. } if win == h && b == button => {
-                self.squeeze(n, slot, false);
+            Grab::Press { win, slot, place, label, media_cmd, button: b, .. } if win == h && b == button => {
+                if media_cmd.is_none() {
+                    self.squeeze(n, slot, false);
+                }
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label {
+                if hit != Some((slot, Some(place))) || !pill_media_release_matches(media_cmd, &label, &spot) {
                     return;
                 }
                 let at = At { monitor, slot, from, x, y };
@@ -622,6 +720,7 @@ impl App {
     }
     /// The button was released where we could not see it.
     pub fn let_go(&mut self) {
+        let had_grab = !matches!(self.grab, Grab::None);
         match std::mem::replace(&mut self.grab, Grab::None) {
             Grab::None => {}
             Grab::Press { win, slot, place, .. } => {
@@ -656,6 +755,9 @@ impl App {
                 self.dirty |= topic::VIEW;
             }
             Grab::Text(..) => {}
+        }
+        if had_grab && self.clear_pill_media_hover() {
+            crate::uia::publish(self);
         }
         self.check_panel_hover();
     }
@@ -755,6 +857,9 @@ impl App {
             self.feel(n, Slot::Bar(island), p, None);
         }
         self.point(n, None);
+        if self.clear_pill_media_hover() {
+            crate::uia::publish(self);
+        }
         let grip = (x - rect.x).clamp(0.0, rect.w);
         let original = self.st.cfg.bar.order.clone();
         let preview = original.clone();
@@ -814,10 +919,51 @@ impl App {
         self.dirty |= topic::VIEW;
     }
 
-    fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32) {
+    fn wheel(&mut self, h: isize, delta: i32, x: i32, y: i32, horizontal: bool, modified: bool) {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].point(x, y);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
+        if slot == Slot::Bar(Island::Apps) {
+            if modified || !matches!(self.grab, Grab::None) {
+                return;
+            }
+            if !self.screens[n].surface(slot).is_some_and(|s| s.what == What::Island(Island::Apps)) {
+                return;
+            }
+            let total = self.st.tasks_on(self.screens[n].m.id).len();
+            let visible = total.min(self.screens[n].ctx.apps);
+            let cur = self.screens[n].ctx.apps_offset;
+            let Some(next) = step_apps_scroll(&mut self.screens[n].apps_wheel, cur, total, visible, delta, horizontal) else {
+                return;
+            };
+            self.screens[n].ctx.apps_offset = next;
+            let ok = self.screens[n].with(&self.st, self.motion, Slot::Bar(Island::Apps), |cx, s| s.repaint_in_place(cx)).is_some_and(|r| r.is_ok());
+            if !ok {
+                self.dirty |= topic::APPS;
+            } else {
+                if self.shown.panel.as_ref().is_some_and(|p| p.monitor == self.screens[n].m.id && p.what == What::Widget(Island::Apps)) {
+                    let pop_ok = self.screens[n].with(&self.st, self.motion, Slot::Pop, |cx, s| s.repaint_in_place(cx)).is_some_and(|r| r.is_ok());
+                    if !pop_ok {
+                        self.dirty |= topic::APPS;
+                    }
+                }
+                self.load_wanted_icons();
+                crate::uia::publish(self);
+            }
+            // Re-evaluate hover, tooltip, and soft preview for the newly arrived app without re-entering magnify.
+            self.screens[n].lens_to(x);
+            let hit = self.screens[n].hit(&self.st, x, y).map(|(s, p)| (h, s, p));
+            self.hover = hit;
+            if let Some((_, s, place)) = hit {
+                let _ = self.screens[n].with(&self.st, self.motion, s, |cx, surf| surf.page.hover(cx, place));
+            }
+            let spot = hit.and_then(|(_, s, p)| self.screens[n].spot(s, p?)).map(|(s, _)| s.clone());
+            self.previews(hit, spot.map(|s| (s.act, s.tip)));
+            return;
+        }
+        if horizontal {
+            return;
+        }
         let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
         if bar {
             // Fine wheels send many small steps.
@@ -1158,6 +1304,16 @@ impl App {
         } else if let Some((w, slot, p)) = self.focus {
             let there = self.index(w).is_some_and(|n| self.screens[n].spot(slot, p).is_some());
             self.show_focus(there.then_some((w, slot, p)));
+        }
+        let pointer_screen = self.pointer.and_then(|(w, x, y)| self.index(w).map(|n| (n, x, y)));
+        if let (Some((n, x, y)), Grab::None | Grab::Press { slot: Slot::Bar(Island::Pill), .. }) = (pointer_screen, &self.grab) {
+            let over_pill = self.wants_media_controls(n)
+                && self.screens[n].hit(&self.st, x, y).is_some_and(|(s, _)| s == Slot::Bar(Island::Pill));
+            for k in 0..self.screens.len() {
+                self.set_pill_media_hover(k, k == n && over_pill);
+            }
+        } else {
+            self.clear_pill_media_hover();
         }
         if let (Some((w, x, y)), Grab::None) = (self.pointer, &self.grab) {
             if let Some(n) = self.index(w) {
@@ -1519,5 +1675,61 @@ mod tests {
         let visible = [(Island::Cpu, 200.0), (Island::Status, 350.0), (Island::Pill, 500.0), (Island::Apps, 700.0)];
         let next = reorder_islands_preserving_hidden(&full, &visible, Island::Pill, 280.0);
         assert_eq!(next, vec![Island::Disk, Island::Memory, Island::Cpu, Island::Pill, Island::Status, Island::Apps, Island::Network]);
+    }
+
+    #[test]
+    fn pill_media_release_matches_by_command_not_label() {
+        use smooth_platform::media::Cmd;
+        let toggle_play = Spot {
+            r: rect(0.0, 0.0, 32.0, 32.0),
+            act: Act::Media(Cmd::Toggle),
+            alt: Act::Open(What::Menu(Menu::Bar)),
+            label: "Play".into(),
+            detail: String::new(),
+            role: Role::Button,
+            glow: Some(16.0),
+            value: 0.0,
+            tip: None,
+            drag: None,
+            take: None,
+            pic: None,
+        };
+        assert!(pill_media_release_matches(Some(Cmd::Toggle), "Pause", &toggle_play));
+        assert!(!pill_media_release_matches(Some(Cmd::Next), "Pause", &toggle_play));
+        let home = Spot { act: Act::Toggle(What::Home), label: "Home".into(), ..toggle_play.clone() };
+        assert!(!pill_media_release_matches(Some(Cmd::Toggle), "Pause", &home));
+        assert!(pill_media_release_matches(None, "Home", &home));
+        assert!(!pill_media_release_matches(None, "Other", &home));
+    }
+
+    #[test]
+    fn apps_scroll_steps_clamp_and_handle_fine_wheel_and_reversal() {
+        let mut wheel = 0;
+        // No overflow: always a no-op and clears remainder.
+        assert_eq!(step_apps_scroll(&mut wheel, 0, 4, 4, -120, false), None);
+        assert_eq!(wheel, 0);
+
+        // Fine wheel: 4 steps of -30 = +1 right.
+        for _ in 0..3 {
+            assert_eq!(step_apps_scroll(&mut wheel, 0, 8, 4, -30, false), None);
+        }
+        assert_eq!(step_apps_scroll(&mut wheel, 0, 8, 4, -30, false), Some(1));
+        assert_eq!(wheel, 0);
+
+        // Multi-notch jump clamps at max_offset (4) and clears remainder.
+        assert_eq!(step_apps_scroll(&mut wheel, 1, 8, 4, -480, false), Some(4));
+        assert_eq!(wheel, 0);
+        assert_eq!(step_apps_scroll(&mut wheel, 4, 8, 4, -120, false), None);
+        assert_eq!(wheel, 0);
+
+        // Direction reversal discards partial remainder in the old direction.
+        assert_eq!(step_apps_scroll(&mut wheel, 2, 8, 4, -60, false), None);
+        assert_eq!(wheel, 60);
+        assert_eq!(step_apps_scroll(&mut wheel, 2, 8, 4, 120, false), Some(1));
+        assert_eq!(wheel, 0);
+
+        // Horizontal wheel: positive moves right, negative moves left.
+        assert_eq!(step_apps_scroll(&mut wheel, 1, 8, 4, 120, true), Some(2));
+        assert_eq!(step_apps_scroll(&mut wheel, 2, 8, 4, -120, true), Some(1));
     }
 }

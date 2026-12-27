@@ -9,6 +9,7 @@ use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr, weekday_short};
+use smooth_core::tasks::Task;
 use smooth_core::{rect, Rect};
 
 pub const H: f32 = 40.0;
@@ -21,6 +22,60 @@ const SHOT_H: f32 = 34.0;
 const SHOT_GAP: f32 = 6.0;
 pub const SHOT_ROUND: f32 = 10.0;
 pub const CODE_SIZE: (f32, f32) = (400.0, 196.0);
+/// Right edge of the album cover area in `Pill::Media`; chrome is clipped here on hover.
+pub const MEDIA_CLIP_X: f32 = 43.0;
+const MEDIA_BTN: f32 = 32.0;
+const MEDIA_GAP: f32 = 4.0;
+const MEDIA_CTRL_W: f32 = MEDIA_BTN * 3.0 + MEDIA_GAP * 2.0;
+
+/// Bounds of the hover media transport controls inside a `Pill::Media` of size `(pill_w, pill_h)`.
+pub fn media_controls_rect(pill_w: f32, pill_h: f32) -> Rect {
+    let x = (46.0 + ((pill_w - 56.0) - MEDIA_CTRL_W).max(0.0) / 2.0).round();
+    rect(x, 0.0, MEDIA_CTRL_W, pill_h)
+}
+
+/// The three 32×32 DIP transport buttons `[prev, toggle, next]` centred vertically inside `r`.
+pub fn media_control_buttons(r: Rect) -> [Rect; 3] {
+    let y = r.y + ((r.h - MEDIA_BTN) / 2.0).round();
+    [0.0, MEDIA_BTN + MEDIA_GAP, (MEDIA_BTN + MEDIA_GAP) * 2.0].map(|dx| rect(r.x + dx, y, MEDIA_BTN, MEDIA_BTN))
+}
+
+/// Paint the Previous / Play-Pause / Next controls inside `r`.
+pub fn draw_media_controls(p: &mut smooth_compose::Painter, c: &Palette, r: Rect, spec: &MediaControlsSpec) {
+    let [prev, toggle, next] = media_control_buttons(r);
+    let disabled = c.dim.alpha(c.dim.a * 0.35);
+    p.icon(g::PREV, prev, 15.0, if spec.can_prev { c.dim } else { disabled });
+    p.circle(toggle.cx(), toggle.cy(), 15.0, c.text);
+    let ink = if c.dark { smooth_core::color::rgb(0x111114) } else { Color::WHITE };
+    p.icon(if spec.playing { g::PAUSE } else { g::PLAY }, toggle, 13.5, ink);
+    p.icon(g::NEXT, next, 15.0, if spec.can_next { c.dim } else { disabled });
+}
+
+/// Click targets for the hover media controls in pill coordinates.
+pub fn media_control_spots(spec: &MediaControlsSpec) -> [Spot; 3] {
+    use smooth_platform::media::Cmd;
+    let [prev, toggle, next] = media_control_buttons(spec.r);
+    let make = |r: Rect, label: &str, act: Act, glow: Option<f32>| Spot {
+        r,
+        act,
+        alt: Act::Open(What::Menu(Menu::Bar)),
+        label: label.into(),
+        detail: String::new(),
+        role: Role::Button,
+        glow,
+        value: 0.0,
+        tip: None,
+        drag: None,
+        take: None,
+        pic: None,
+    };
+    let radius = Some(MEDIA_BTN / 2.0);
+    [
+        make(prev, tr("Previous"), if spec.can_prev { Act::Media(Cmd::Prev) } else { Act::None }, spec.can_prev.then_some(MEDIA_BTN / 2.0)),
+        make(toggle, if spec.playing { tr("Pause") } else { tr("Play") }, Act::Media(Cmd::Toggle), radius),
+        make(next, tr("Next"), if spec.can_next { Act::Media(Cmd::Next) } else { Act::None }, spec.can_next.then_some(MEDIA_BTN / 2.0)),
+    ]
+}
 
 /// Lays things out from left to right. Without a painter it only measures.
 struct Flow<'u, 'a, 'p> {
@@ -468,6 +523,14 @@ pub fn level_color(c: &Palette, level: u8) -> Color {
     }
 }
 
+pub(super) fn overflow_apps(tasks: &[Task], start: usize, end: usize) -> impl Iterator<Item = &Task> {
+    tasks[..start].iter().chain(&tasks[end..])
+}
+
+fn overflow_alert(st: &State, tasks: &[Task], start: usize, end: usize) -> bool {
+    overflow_apps(tasks, start, end).any(|t| st.alert(t))
+}
+
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let c = f.c;
     let icon = st.cfg.bar.icon_size;
@@ -480,8 +543,8 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
         s.pic = Some(START.into());
     });
     let tasks = st.tasks_on(ctx.monitor);
-    let n = tasks.len().min(ctx.apps);
-    for t in &tasks[..n] {
+    let (start, end) = ctx.apps_window(tasks.len());
+    for t in &tasks[start..end] {
         f.add(SLOT, |ui, r| {
             let name = st.app_name(&t.id);
             let on = t.windows.contains(&st.active);
@@ -518,9 +581,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             }
         });
     }
-    if n < tasks.len() {
+    if end - start < tasks.len() {
         f.add(SLOT, |ui, r| {
-            let alert = tasks[n..].iter().any(|t| st.alert(t));
+            let alert = overflow_alert(st, &tasks, start, end);
             ui.p.icon(g::MORE, r, 16.0, if alert { c.warn } else { c.dim });
             ui.spot(r.center(36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
@@ -629,6 +692,16 @@ fn pill(f: &mut Flow, st: &State) {
             f.gap(14.0);
             f.add(26.0, |ui, r| ui.out.wave = Some((r.center(26.0, 20.0), music_color(st))));
             f.gap(16.0);
+            if let Some(ui) = &mut f.ui {
+                let area = ui.p.area();
+                ui.out.media_controls = Some(MediaControlsSpec {
+                    r: media_controls_rect(area.w, area.h),
+                    clip_x: MEDIA_CLIP_X,
+                    playing: t.playing,
+                    can_prev: t.can_prev,
+                    can_next: t.can_next,
+                });
+            }
         }
         Pill::Timer => {
             let Some(t) = &st.timer else { return };
@@ -824,10 +897,98 @@ pub fn code(ui: &mut Ui) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use smooth_compose::Gfx;
+    use smooth_platform::media::{Cmd, Track};
+    use std::time::Instant;
+
+    fn media_state(title: &str, playing: bool, can_prev: bool, can_next: bool) -> State {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, lang: smooth_core::i18n::Locale::En, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.track = Some(Track {
+            app: "Spotify".into(),
+            title: title.into(),
+            artist: "Artist".into(),
+            cover: None,
+            playing,
+            position: 0.0,
+            duration: 180.0,
+            at: Instant::now(),
+            can_next,
+            can_prev,
+            can_seek: true,
+            sources: 1,
+        });
+        st
+    }
+
     #[test]
     fn codes_are_split_in_half() {
         assert_eq!(super::spaced("482913"), "482 913");
         assert_eq!(super::spaced("1234"), "1234");
         assert_eq!(super::spaced("AB-12-CD"), "AB-12-CD");
+    }
+
+    #[test]
+    fn apps_scroll_keeps_constant_width_and_alerts_both_sides() {
+        let sh = Gfx::fonts().unwrap();
+        let mut ctx = Ctx { apps: 4, apps_offset: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, lang: smooth_core::i18n::Locale::En, accent: None };
+        let mut st = State::new(Default::default(), look);
+        st.tasks = (1..=8).map(|i| Task { id: i.to_string(), windows: vec![i], pinned: false }).collect();
+        let first = size(&st, &sh, ctx, Island::Apps);
+        assert_eq!(first, (10.0 + 6.0 * SLOT, H));
+        for offset in [0, 2, 4] {
+            ctx.apps_offset = offset;
+            assert_eq!(size(&st, &sh, ctx, Island::Apps), first);
+            let (start, end) = ctx.apps_window(st.tasks.len());
+            for hwnd in 1..=8 {
+                st.attention.clear();
+                st.attention.insert(hwnd);
+                let hidden = !(offset..offset + 4).contains(&(hwnd as usize - 1));
+                assert_eq!(overflow_alert(&st, &st.tasks, start, end), hidden, "offset={offset}, hwnd={hwnd}");
+            }
+        }
+    }
+
+    #[test]
+    fn media_controls_fit_without_changing_pill_width() {
+        let sh = Gfx::fonts().unwrap();
+        let ctx = Ctx { apps: 0, apps_offset: 0, monitor: 1, w: 1920.0, h: 1080.0 };
+        for title in ["A", "Yalan", "A Very Long Song Title That Exceeds The Maximum Pill Text Width"] {
+            let st = media_state(title, true, true, true);
+            let (w, h) = size(&st, &sh, ctx, Island::Pill);
+            assert_eq!(h, PILL_H);
+            let r = media_controls_rect(w, h);
+            assert!(r.x >= MEDIA_CLIP_X, "title={title} w={w} r={r:?}");
+            assert!(r.right() <= w - 8.0, "title={title} w={w} r={r:?}");
+            for b in media_control_buttons(r) {
+                assert_eq!((b.w, b.h), (MEDIA_BTN, MEDIA_BTN));
+                assert!(b.x >= 38.0 && b.right() <= w - 8.0 && b.y >= 0.0 && b.bottom() <= h);
+            }
+        }
+    }
+
+    #[test]
+    fn media_control_spots_handle_playing_paused_and_disabled() {
+        let playing = MediaControlsSpec { r: media_controls_rect(220.0, PILL_H), clip_x: MEDIA_CLIP_X, playing: true, can_prev: true, can_next: false };
+        let spots = media_control_spots(&playing);
+        assert!(matches!(spots[0].act, Act::Media(Cmd::Prev)));
+        assert!(spots[0].glow.is_some());
+        assert!(matches!(spots[1].act, Act::Media(Cmd::Toggle)));
+        assert_eq!(spots[1].label, tr("Pause"));
+        assert!(matches!(spots[2].act, Act::None));
+        assert!(spots[2].glow.is_none());
+        for s in &spots {
+            assert!(matches!(s.alt, Act::Open(What::Menu(Menu::Bar))));
+        }
+
+        let paused = MediaControlsSpec { playing: false, can_prev: false, can_next: true, ..playing };
+        let spots = media_control_spots(&paused);
+        assert!(matches!(spots[0].act, Act::None));
+        assert!(spots[0].glow.is_none());
+        assert_eq!(spots[1].label, tr("Play"));
+        assert!(matches!(spots[2].act, Act::Media(Cmd::Next)));
+        assert!(spots[2].glow.is_some());
     }
 }
