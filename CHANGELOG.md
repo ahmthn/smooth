@@ -3,6 +3,17 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.6.0
+
+### New
+
+- Single-EXE UltraSS screen tools integration: region, window, fullscreen, and scrolling screenshots with 4× super-resolution, interactive OCR, floating pin windows, built-in image editor, color picker, Shift+Wheel multi-monitor screen zoom, Spotify media/volume controls, and custom key remapping (`smooth --tool`).
+- Long-press island reordering directly on the bar, unified pill toast notifications for screen tools, and Task Scheduler logon autostart for faster startup.
+
+### Better
+
+- Event-driven Spotify volume guard (removed 10 Hz idle polling), zero-polling named-pipe IPC (`WaitForMultipleObjects` + instant 0 ms closed-tool launch), zero-copy 4× `CF_DIB` clipboard write/decode with fixed ring-buffer sharpening (~220–316 MiB lower peak memory on 4× captures), notification `late` polling reset, and 120 s Codex session scan caching.
+
 ## 0.5.1
 
 ### New
