@@ -125,6 +125,15 @@ impl List<'_, '_, '_> {
             self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act);
         }
     }
+    fn switch_with_button(&mut self, title: &str, sub: &str, on: bool, toggle_act: Act, label: &str, btn_act: Act) {
+        let bw = self.ui.p.measure(label, 13.0, 600) + 32.0;
+        let ctl = bw + 12.0 + 44.0;
+        if let Some(r) = self.card(title, sub, ctl) {
+            self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, toggle_act);
+            let btn = rect(r.right() - ROW_PAD - 44.0 - 12.0 - bw, r.cy() - 16.0, bw, 32.0);
+            self.ui.button(btn, None, label, Kind::Normal, btn_act).detail = title.into();
+        }
+    }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
         let w = items.iter().map(|i| self.ui.p.measure(i.0, 12.5, 600)).fold(0.0, f32::max) + 26.0;
         let w = (w * items.len() as f32).min((self.a.w - 2.0 * ROW_PAD) * 0.62);
@@ -429,7 +438,7 @@ fn rows(l: &mut List, p: Page) {
             l.toggle(tr("Enable key remapping"), "", cfg.keyboard.enabled, |c| c.keyboard.enabled ^= true);
             for (i, rule) in cfg.keyboard.mappings.iter().enumerate() {
                 let title = format!("{} → {}", rule.src, rule.dst);
-                l.switch(
+                l.switch_with_button(
                     &title,
                     tr("Click to toggle"),
                     rule.enabled,
@@ -438,10 +447,6 @@ fn rows(l: &mut List, p: Page) {
                             m.enabled ^= true;
                         }
                     })),
-                );
-                l.button(
-                    "",
-                    "",
                     tr("Remove"),
                     Act::Set(Rc::new(move |c| {
                         if i < c.keyboard.mappings.len() {
