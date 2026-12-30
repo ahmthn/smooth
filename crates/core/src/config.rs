@@ -1160,7 +1160,7 @@ impl Default for Bar {
             edge: Edge::Bottom,
             order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
             left: vec![],
-            right: vec![],
+            right: vec![ShowDesktop],
             locked: false,
             all_screens: true,
             screens: BTreeMap::new(),
@@ -1427,8 +1427,12 @@ impl Config {
             c.ai.ask_codex = true;
         }
         // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
-        if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {
-            c.bar.put(Island::ShowDesktop, Some(Zone::Right));
+        if t.get("bar").is_some_and(|b| b.get("right").is_none()) {
+            if c.bar.order.last() == Some(&Island::ShowDesktop) {
+                c.bar.put(Island::ShowDesktop, Some(Zone::Right));
+            } else if c.bar.order.contains(&Island::ShowDesktop) {
+                c.bar.right.retain(|i| *i != Island::ShowDesktop);
+            }
         }
         // Up to 0.7.2 the default 2x2 wide grid had Sound instead of Hotspot.
         // Migrate legacy untouched defaults once; leave customized tile lists alone.
@@ -1709,8 +1713,8 @@ mod tests {
         c.bar.profiles.insert("a".into(), Profile { name: "Work".into(), command: "\"C:\\b.exe\" --profile=2".into(), ..Default::default() });
         assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
         c.bar.floating_panels = true;
-        assert!(!c.bar.order.contains(&Island::ShowDesktop));
-        c.bar.order.push(Island::ShowDesktop);
+        assert_eq!(c.bar.right, [Island::ShowDesktop]);
+        c.bar.put(Island::ShowDesktop, Some(Zone::Middle));
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
         c.bar.pins = Some(vec![]);
         assert!(Config::parse(&toml::to_string_pretty(&c).unwrap()).bar.profiles.is_empty(), "nobody needs it any more");
@@ -1837,7 +1841,7 @@ mod tests {
         b.put(Status, Some(Zone::Right));
         assert_eq!(b.layout(), None);
         b.reset_layout();
-        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[][..], &[Disk, Memory, Cpu, Tray, Status, Pill, Apps, Ai][..], &[][..]));
+        assert_eq!((&b.left[..], &b.order[..], &b.right[..]), (&[][..], &[Disk, Memory, Cpu, Tray, Status, Pill, Apps, Ai][..], &[ShowDesktop][..]));
     }
     #[test]
     fn a_bar_on_some_screens() {

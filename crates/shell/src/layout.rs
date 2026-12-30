@@ -449,6 +449,7 @@ mod tests {
     fn the_button_for_the_desktop_goes_to_the_corner() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1536.4, 864.0);
+        st.cfg.bar.put(Island::ShowDesktop, None);
         let before = islands(&st, &sh, &mut ctx, None);
         st.cfg.bar.put(Island::ShowDesktop, Some(Zone::Right));
         let mut after = islands(&st, &sh, &mut ctx, None);
@@ -555,6 +556,7 @@ mod tests {
         let sh = shared();
         for i in [Island::Cpu, Island::Ai, Island::Wallpaper] {
             let (mut ctx, mut st) = screen(1920.0, 1080.0);
+            st.cfg.bar.right.clear();
             st.cfg.bar.order = vec![Island::Apps, Island::Pill, i, Island::Status];
             let row = islands(&st, &sh, &mut ctx, None);
             // Just too narrow for the button at rest.
@@ -685,6 +687,7 @@ mod tests {
     fn a_full_load_moves_nothing() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1920.0, 1080.0);
+        st.cfg.bar.right.clear();
         st.cfg.bar.order = vec![Island::Memory, Island::Cpu, Island::Disk, Island::Status, Island::Pill];
         st.cfg.bar.disk = DiskShows::Activity;
         let mut row = |percent: u8| {

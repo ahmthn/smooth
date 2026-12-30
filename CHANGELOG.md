@@ -3,6 +3,12 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.4
+
+### Changed
+
+- **Show desktop corner button enabled by default**: Added `show-desktop` to the default right corner (`bar.right = ["show-desktop"]`) so clicking the bottom-right corner minimizes/restores all windows out of the box on fresh installs and layout resets.
+
 ## 0.7.3
 
 ### Improved
