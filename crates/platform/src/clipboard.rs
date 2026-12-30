@@ -18,6 +18,12 @@ pub enum Clip {
     Png(Vec<u8>),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadClip {
+    pub clip: Clip,
+    pub shot_id: Option<u64>,
+}
+
 struct Open;
 impl Open {
     fn new(owner: isize) -> Option<Open> {
@@ -105,6 +111,11 @@ pub fn reader() -> isize {
 /// open, before copying or decoding a potentially large bitmap. Zero is unknown.
 /// Nobody tells twice, so this waits up to two seconds for its turn: not for the thread with the windows.
 pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {
+    read_changed_meta(owner, last).map(|r| r.clip)
+}
+
+/// Read clipboard content and Smooth capture marker under the same clipboard lock and sequence number.
+pub fn read_changed_meta(owner: isize, last: &mut u32) -> Option<ReadClip> {
     unsafe {
         let _open = Open::within(owner, 400)?;
         let sequence = GetClipboardSequenceNumber();
@@ -115,8 +126,30 @@ pub fn read_changed(owner: isize, last: &mut u32) -> Option<Clip> {
             return None;
         }
         let clip = read_open()?;
+        let shot_id = capture_marker();
         *last = GetClipboardSequenceNumber();
-        Some(clip)
+        Some(ReadClip { clip, shot_id })
+    }
+}
+
+fn capture_marker() -> Option<u64> {
+    unsafe {
+        let format = RegisterClipboardFormatW(w!("Smooth.Capture.v1"));
+        if format == 0 || !has(format) {
+            return None;
+        }
+        let handle = HGLOBAL(GetClipboardData(format).ok()?.0);
+        if GlobalSize(handle) != size_of::<u64>() {
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(std::slice::from_raw_parts(ptr, 8));
+        let _ = GlobalUnlock(handle);
+        Some(u64::from_le_bytes(raw))
     }
 }
 
@@ -172,6 +205,11 @@ pub fn dropped(d: HDROP) -> Vec<String> {
             })
             .collect()
     }
+}
+
+/// Device-independent bitmap decoder shared with legacy pin import.
+pub(crate) fn decode_dib(b: &[u8]) -> Option<Pixels> {
+    dib(b)
 }
 
 /// A device-independent bitmap. GDI converts every variant for us.

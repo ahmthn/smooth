@@ -1,13 +1,33 @@
 //! The keys the shell answers instead of Windows. The hook has a thread to itself: whatever the
 //! rest of the program does, typing stays immediate.
+pub mod hotkeys;
+pub mod remap;
+pub mod spotify;
+
 use crate::Post;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
+use std::sync::{Mutex, Once, OnceLock};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub use hotkeys::{HotkeyBindings, ToolHotkey};
+pub use remap::RemapRule;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolsKeyConfig {
+    pub spotify_enabled: bool,
+    pub spotify_restore_volume: bool,
+    pub remap_enabled: bool,
+    pub remap_paused: bool,
+    pub remap_rules: Vec<RemapRule>,
+    pub hotkeys: HotkeyBindings,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
@@ -43,6 +63,8 @@ pub enum Key {
     Lock(bool, bool),
     /// A shortcut that belongs to Windows, but Windows did not get to see it. With Shift?
     Native(u16, bool),
+    /// Integrated screen tool global hotkey.
+    Tool(ToolHotkey),
 }
 
 /// Handle standalone Win while leaving Win combinations to Windows.
@@ -64,6 +86,11 @@ pub static LOCKS: AtomicBool = AtomicBool::new(false);
 /// Set by the shell while the window switcher is open.
 pub static SWITCHING: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
+static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
+static TOOLS_CFG: OnceLock<Mutex<ToolsKeyConfig>> = OnceLock::new();
+static REGISTER_KEY_WIN: Once = Once::new();
+const KEY_WIN_CLASS: PCWSTR = w!("SmoothKeysMessageWindow");
+const WM_APP_RECONFIGURE: u32 = WM_APP + 101;
 /// When keys for a screenshot were pressed last, in milliseconds since the start of Windows; 0 for never.
 static SNIP: AtomicU64 = AtomicU64::new(0);
 
@@ -406,9 +433,44 @@ fn native(v: VIRTUAL_KEY, shift: bool) -> bool {
 
 thread_local! {
     static STATE: RefCell<(Machine, Option<Post<Key>>)> = RefCell::new((Machine::default(), None));
+    static HOTKEYS: RefCell<Option<hotkeys::HotkeyManager>> = const { RefCell::new(None) };
 }
 
-const OURS: usize = 0x534d_4f4f;
+pub(crate) const OURS: usize = 0x534d_4f4f;
+
+fn current_tools_cfg() -> ToolsKeyConfig {
+    TOOLS_CFG
+        .get_or_init(|| Mutex::new(ToolsKeyConfig::default()))
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Applies dynamic Spotify, remapping, and global hotkey settings to the hook thread.
+pub fn reconfigure(cfg: ToolsKeyConfig) {
+    spotify::configure(cfg.spotify_enabled, cfg.spotify_restore_volume);
+    remap::configure(cfg.remap_enabled, cfg.remap_paused, &cfg.remap_rules);
+    if let Ok(mut g) = TOOLS_CFG.get_or_init(|| Mutex::new(ToolsKeyConfig::default())).lock() {
+        *g = cfg;
+    }
+    let hwnd = MSG_HWND.load(Relaxed);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_APP_RECONFIGURE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn set_remap_paused(paused: bool) {
+    remap::set_paused(paused);
+    if let Ok(mut g) = TOOLS_CFG.get_or_init(|| Mutex::new(ToolsKeyConfig::default())).lock() {
+        g.remap_paused = paused;
+    }
+}
+
+pub fn hotkey_conflicts() -> Vec<String> {
+    hotkeys::last_conflicts()
+}
 
 /// Windows did not take the last key that we slipped in, see `On::deaf`.
 static REFUSED: AtomicBool = AtomicBool::new(false);
@@ -468,6 +530,10 @@ pub fn paste() {
         SendInput(&[press(VK_CONTROL, false), press(VK_V, false), press(VK_V, true), press(VK_CONTROL, true)], size_of::<INPUT>() as i32);
     }
 }
+/// Press Win+D for the user to toggle "Show desktop".
+pub fn toggle_desktop() -> bool {
+    unsafe { SendInput(&[press(VK_LWIN, false), press(VK_D, false), press(VK_D, true), press(VK_LWIN, true)], size_of::<INPUT>() as i32) == 4 }
+}
 /// The right to come to the front a moment later, when a program that runs as administrator may be there: Windows takes no
 /// input from us then. It lets whoever's hotkey is pressed come forward, so one is pressed that is on no keyboard.
 pub struct Right;
@@ -508,6 +574,10 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if k.dwExtraInfo != OURS {
                 let down = matches!(w.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let injected = k.flags.contains(LLKHF_INJECTED);
+                // Priority 1 (after OURS): Spotify Ctrl+Volume knob/keys (including injected HID volume keys).
+                if spotify::on_ll_key(k.vkCode, down, injected) {
+                    return LRESULT(1);
+                }
                 let mut on = On {
                     win_only: WIN_ONLY.load(Relaxed),
                     win: WIN.load(Relaxed),
@@ -580,9 +650,54 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 if v.swallow {
                     return LRESULT(1);
                 }
+                // User key remapping runs only if Smooth's own shortcuts did not consume the key.
+                if remap::on_ll_key(k.vkCode, down, injected) {
+                    return LRESULT(1);
+                }
             }
         }
         CallNextHookEx(None, code, w, l)
+    }
+}
+
+unsafe extern "system" fn key_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_APP_RECONFIGURE => {
+            let cfg = current_tools_cfg();
+            spotify::configure(cfg.spotify_enabled, cfg.spotify_restore_volume);
+            remap::configure(cfg.remap_enabled, cfg.remap_paused, &cfg.remap_rules);
+            HOTKEYS.with_borrow_mut(|slot| {
+                if let Some(hk) = slot.as_mut() {
+                    let _ = hk.apply(&cfg.hotkeys);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            let id = wparam.0 as i32;
+            let ev = HOTKEYS.with_borrow(|slot| slot.as_ref().and_then(|hk| hk.dispatch(id)));
+            if let Some(ev) = ev {
+                match ev {
+                    hotkeys::HotkeyEvent::Spotify(action_id) => {
+                        let _ = spotify::handle_hotkey(action_id);
+                    }
+                    hotkeys::HotkeyEvent::Tool(tool_hk) => {
+                        STATE.with_borrow(|(_, post)| {
+                            if let Some(p) = post.as_ref() {
+                                p(Key::Tool(tool_hk));
+                            }
+                        });
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        _ => {
+            if spotify::handle_message(hwnd, msg, wparam, lparam) {
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 }
 
@@ -596,11 +711,64 @@ pub fn start(post: Post<Key>) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         STATE.set((Machine::default(), Some(post)));
         let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) else { return };
+        REGISTER_KEY_WIN.call_once(|| {
+            let hinst = GetModuleHandleW(None).unwrap_or_default();
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(key_wndproc),
+                hInstance: hinst.into(),
+                lpszClassName: KEY_WIN_CLASS,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
+        let hwnd = GetModuleHandleW(None)
+            .ok()
+            .and_then(|hinst| {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    KEY_WIN_CLASS,
+                    w!("SmoothKeys"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(hinst.into()),
+                    None,
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+        if !hwnd.is_invalid() {
+            MSG_HWND.store(hwnd.0 as isize, Relaxed);
+            let cfg = current_tools_cfg();
+            spotify::configure(cfg.spotify_enabled, cfg.spotify_restore_volume);
+            remap::configure(cfg.remap_enabled, cfg.remap_paused, &cfg.remap_rules);
+            spotify::init_window(hwnd);
+            let mut hk = hotkeys::HotkeyManager::new(hwnd);
+            let _ = hk.apply(&cfg.hotkeys);
+            HOTKEYS.set(Some(hk));
+        }
         THREAD.store(GetCurrentThreadId(), Relaxed);
         let _ = tx.send(());
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
         let _ = UnhookWindowsHookEx(h);
+        HOTKEYS.with_borrow_mut(|slot| {
+            if let Some(mut hk) = slot.take() {
+                hk.unregister_all();
+            }
+        });
+        if !hwnd.is_invalid() {
+            spotify::shutdown(hwnd);
+            MSG_HWND.store(0, Relaxed);
+            let _ = DestroyWindow(hwnd);
+        }
         THREAD.store(0, Relaxed);
     });
     let _ = rx.recv_timeout(std::time::Duration::from_secs(2));

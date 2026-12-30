@@ -198,8 +198,8 @@ fn panel_level(b: [u8; 3], plugged: Option<bool>) -> f32 {
 }
 /// The laptop's own panel.
 fn panel(set: Option<f32>) -> Option<f32> {
-    unsafe {
-        let h = CreateFileW(w!(r"\\.\LCD"), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
+    let run = |access: u32| unsafe {
+        let h = CreateFileW(w!(r"\\.\LCD"), access, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, Default::default(), None).ok()?;
         let mut n = 0u32;
         let r = if let Some(v) = set {
             let v = v.clamp(0.0, 1.0);
@@ -212,7 +212,8 @@ fn panel(set: Option<f32>) -> Option<f32> {
         };
         let _ = CloseHandle(h);
         r
-    }
+    };
+    run(0).or_else(|| run(GENERIC_READ.0 | GENERIC_WRITE.0))
 }
 thread_local! {
     /// The darkest and the brightest of the monitors that were asked.

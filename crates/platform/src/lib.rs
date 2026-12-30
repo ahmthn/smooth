@@ -29,6 +29,7 @@ pub mod night;
 pub mod notify;
 pub mod ocr;
 pub mod opencode;
+pub mod pin_import;
 pub mod place;
 pub mod power;
 pub mod privacy;
@@ -42,6 +43,7 @@ pub mod vpn;
 pub mod wallpaper;
 pub mod web;
 pub mod wins;
+pub mod zoom;
 
 use std::sync::Arc;
 

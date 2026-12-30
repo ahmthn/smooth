@@ -203,8 +203,9 @@ pub fn start(post: Post<Event>) -> Sender<Cmd> {
         let mut looks = Looks::default();
         loop {
             // The change event only works for packaged apps, so see whether something was written. Now and then look
-            // anyway: some run out.
-            match rx.recv_timeout(TURN) {
+            // anyway: some run out. Back off to 10s while access is denied to avoid idle WinRT churn.
+            let wait = if denied { Duration::from_secs(10) } else { TURN };
+            match rx.recv_timeout(wait) {
                 Ok(Cmd::Remove(id)) => {
                     let _ = l.RemoveNotification(id);
                     gone.insert(id);
