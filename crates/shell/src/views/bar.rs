@@ -4,7 +4,7 @@ use crate::ui::*;
 use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::{Maker, Phase};
-use smooth_core::bluetooth::{rings, DeviceKind};
+use smooth_core::bluetooth::{peripheral_rings, DeviceKind};
 use smooth_core::color::{Color, Palette};
 use smooth_core::config::{Ai, AtRest, Bar, Count, DateShows, Desks, Detail, DiskShows, Edge, GpuShows, Island, Marks, Meters, Percentage, Several, Showing, StartButton, Status, Symbol};
 use smooth_core::date::{countdown, minutes, Date};
@@ -445,12 +445,20 @@ pub fn device_glyph(k: DeviceKind) -> char {
         DeviceKind::Phone => g::PHONE,
     }
 }
-/// The battery of a device is nobody's business until it runs out.
-pub fn device_color(percent: u8, c: &Palette) -> Color {
+pub fn device_color(percent: u8, charging: Option<bool>, c: &Palette) -> Color {
     match percent {
+        _ if charging == Some(true) => c.good,
         0..=10 => c.bad,
         11..=Status::LOW => c.warn,
-        _ => c.dim,
+        _ => c.text,
+    }
+}
+
+fn show_percent(mode: Percentage, percent: u8, charging: bool) -> bool {
+    match mode {
+        Percentage::Always => true,
+        Percentage::Low => percent <= Status::LOW && !charging,
+        Percentage::Never => false,
     }
 }
 
@@ -661,17 +669,31 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     f.sized(st.keyboard.sign.unwrap_or(&l.short), widest.unwrap_or(""), 12.5, 600, c.dim);
                 });
             }
-            let rings = if st.cfg.status.devices { rings(&st.net.devices) } else { vec![] };
+            let rings = if st.cfg.status.devices { peripheral_rings(&st.net.devices, &st.hid_devices) } else { vec![] };
             if !rings.is_empty() {
-                let words: Vec<_> = rings.iter().map(|(d, v)| format!("{} {}", d.name, smooth_core::i18n::percent(*v))).collect();
-                chunk(f, "Bluetooth", words.join(comma()), Some(words.join(" · ")), Act::Toggle(What::Quick(Quick::Bluetooth)), &mut |f| {
-                    for (n, (d, v)) in rings.iter().enumerate() {
+                let words: Vec<_> = rings
+                    .iter()
+                    .map(|d| {
+                        let level = format!("{} {}", d.name, smooth_core::i18n::percent(d.percent));
+                        if d.charging == Some(true) {
+                            format!("{level} ({})", tr("Charging"))
+                        } else {
+                            level
+                        }
+                    })
+                    .collect();
+                chunk(f, tr("Batteries of devices"), words.join(comma()), Some(words.join(" · ")), Act::Toggle(What::Quick(Quick::Bluetooth)), &mut |f| {
+                    for (n, d) in rings.iter().enumerate() {
                         f.gap(if n > 0 { 7.0 } else { 0.0 });
+                        let col = device_color(d.percent, d.charging, &c);
                         f.add(20.0, |ui, r| {
-                            let col = device_color(*v, &c);
-                            ui.p.ring(r.cx(), r.cy(), 9.0, 2.0, *v as f32 / 100.0, col, c.track);
+                            ui.p.ring(r.cx(), r.cy(), 9.0, 2.0, d.percent as f32 / 100.0, col, c.track);
                             ui.p.icon(device_glyph(d.kind), r, 9.0, col);
                         });
+                        if show_percent(st.cfg.status.battery_percent, d.percent, d.charging == Some(true)) {
+                            f.step(3.0);
+                            f.sized(&smooth_core::i18n::percent(d.percent), &percent(1.0), if f.down { 11.0 } else { 12.5 }, 400, col);
+                        }
                     }
                 });
             }
@@ -692,13 +714,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                             (Symbol::Sound, _) => f.icon(volume_glyph(st), 15.0, if st.sound.muted { c.dim } else { c.text }),
                             (Symbol::Battery, Some(b)) => {
                                 f.icon(battery_glyph(b), 17.0, battery_color(b, &c, c.text));
-                                let low = b.percent <= Status::LOW && !b.plugged;
-                                let number = match st.cfg.status.battery_percent {
-                                    Percentage::Always => true,
-                                    Percentage::Low => low,
-                                    Percentage::Never => false,
-                                };
-                                if number {
+                                if show_percent(st.cfg.status.battery_percent, b.percent, b.plugged) {
                                     f.step(3.0);
                                     f.sized(&smooth_core::i18n::percent(b.percent), &percent(1.0), if f.down { 11.0 } else { 12.5 }, 400, c.dim);
                                 }
@@ -1714,6 +1730,47 @@ pub fn code(ui: &mut Ui) {
 mod tests {
     fn plain() -> smooth_platform::util::SystemLook {
         smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None }
+    }
+    #[test]
+    fn peripheral_rings_keep_their_space_and_open_devices() {
+        use super::*;
+        use crate::ui::tests::{screen, state, Easel};
+        use smooth_core::bluetooth::{Bluetooth, HidDevice, Transport};
+        let mut st = state();
+        let sh = smooth_compose::Gfx::fonts().unwrap();
+        let easel = Easel::new();
+        let ctx = screen(1080.0);
+        let measure = |st: &State| size(st, &sh, ctx, Island::Status);
+        st.net.devices = vec![Bluetooth { name: "Air3".into(), connected: true, kind: DeviceKind::Headphones, battery: Some(89), ..Default::default() }];
+        st.hid_devices =
+            vec![HidDevice { id: "a".into(), name: "FLOW PRO_2.4G".into(), kind: DeviceKind::Mouse, transport: Transport::Wireless24, connected: true, battery: Some(80), charging: Some(true) }];
+        for edge in [Edge::Top, Edge::Left] {
+            st.cfg.bar.edge = edge;
+            st.cfg.status.battery_percent = Percentage::Always;
+            let full = measure(&st);
+            for value in [1, 10, 80, 100] {
+                st.hid_devices[0].battery = Some(value);
+                assert_eq!(measure(&st), full);
+            }
+            let out = easel.draw(&st, ctx, full, |ui| draw(ui, Island::Status));
+            let spot = out.spots.iter().find(|s| matches!(s.act, Act::Toggle(What::Quick(Quick::Bluetooth)))).unwrap();
+            assert_eq!(spot.tip.as_deref(), Some(format!("FLOW PRO_2.4G {} ({}) · Air3 {}", percent(1.0), tr("Charging"), percent(0.89)).as_str()));
+            st.cfg.status.battery_percent = Percentage::Never;
+            let compact = measure(&st);
+            assert!(compact.0 + compact.1 < full.0 + full.1);
+            st.cfg.status.battery_percent = Percentage::Low;
+            st.hid_devices[0].battery = Some(10);
+            assert_eq!(measure(&st), compact);
+            st.hid_devices[0].charging = Some(false);
+            assert_ne!(measure(&st), compact);
+            st.hid_devices[0].charging = Some(true);
+        }
+        let c = st.pal;
+        assert_eq!(device_color(10, Some(true), &c), c.good);
+        assert_eq!(device_color(10, None, &c), c.bad);
+        assert_eq!(device_color(11, None, &c), c.warn);
+        assert_eq!(device_color(20, None, &c), c.warn);
+        assert_eq!(device_color(21, None, &c), c.text);
     }
     #[test]
     fn show_desktop_is_a_button_without_a_panel() {

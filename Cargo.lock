@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-compose"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "smooth-motion",
  "smooth-shapes",
@@ -349,7 +349,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "miniz_oxide 0.9.1",
  "serde",
@@ -360,11 +360,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "0.7.5"
+version = "0.7.6"
 
 [[package]]
 name = "smooth-platform"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "smooth-core",
  "windows",
@@ -375,14 +375,14 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "smooth-shell"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -525,7 +525,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "ultrass-imaging"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "base64",
  "fast_image_resize",
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "ultrass-platform"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "ultrass-protocol"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "ultrass-runtime"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "ultrass-imaging",
  "ultrass-platform",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "ultrass-storage"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "ultrass-ui"
-version = "0.7.5"
+version = "0.7.6"
 dependencies = [
  "smooth-compose",
  "smooth-motion",

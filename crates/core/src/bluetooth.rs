@@ -131,14 +131,99 @@ pub fn devices(paired: Vec<Paired>, levels: &[Level], sound: &[(u128, bool)]) ->
     all
 }
 
-/// Those with a ring on the bar. There is room for three, and what is nearly empty matters most.
-pub fn rings(devices: &[Bluetooth]) -> Vec<(&Bluetooth, u8)> {
-    let mut all: Vec<_> = devices.iter().filter(|d| d.connected).filter_map(|d| Some((d, d.battery?))).collect();
-    while all.len() > 3 {
-        let fullest = (0..all.len()).max_by_key(|i| all[*i].1).unwrap_or(0);
-        all.remove(fullest);
+/// In order of preference when a mouse reports through more than one interface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Transport {
+    Bluetooth,
+    Wireless24,
+    Wired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HidDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub transport: Transport,
+    pub connected: bool,
+    pub battery: Option<u8>,
+    pub charging: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeripheralBattery {
+    pub name: String,
+    pub kind: DeviceKind,
+    pub transport: Transport,
+    pub percent: u8,
+    pub charging: Option<bool>,
+}
+
+impl Bluetooth {
+    pub fn is_audio(&self) -> bool {
+        self.audio || matches!(self.kind, DeviceKind::Headphones | DeviceKind::Speaker)
     }
-    all
+
+    pub fn battery_view(&self) -> Option<PeripheralBattery> {
+        let percent = self.battery.filter(|&v| self.connected && v <= 100)?;
+        Some(PeripheralBattery { name: self.name.clone(), kind: self.kind, transport: Transport::Bluetooth, percent, charging: None })
+    }
+}
+
+impl HidDevice {
+    pub fn battery_view(&self) -> Option<PeripheralBattery> {
+        let percent = self.battery.filter(|&v| self.connected && v <= 100)?;
+        Some(PeripheralBattery { name: self.name.clone(), kind: self.kind, transport: self.transport, percent, charging: self.charging })
+    }
+}
+
+fn mouse_model(d: &PeripheralBattery) -> Option<(String, bool)> {
+    if d.kind != DeviceKind::Mouse {
+        return None;
+    }
+    let name = d.name.trim().to_lowercase();
+    let base = ["_2.4g", " 2.4g", "_bt", " bt", "_usb", "_wired"].iter().find_map(|s| name.strip_suffix(s));
+    let model = base.unwrap_or(&name).trim();
+    (!model.is_empty()).then(|| (model.into(), base.is_some()))
+}
+
+/// Keep the pairings intact. Only the bar combines different modes of the same mouse.
+pub fn peripheral_rings(bt: &[Bluetooth], hid: &[HidDevice]) -> Vec<PeripheralBattery> {
+    let bluetooth = bt.iter().filter_map(|d| Some((d.battery_view()?, d.is_audio())));
+    let usb = hid.iter().filter_map(|d| Some((d.battery_view()?, matches!(d.kind, DeviceKind::Headphones | DeviceKind::Speaker))));
+    let all: Vec<_> = bluetooth.chain(usb).collect();
+    let mut models = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (i, (d, _)) in all.iter().enumerate() {
+        if let Some((model, suffix)) = mouse_model(d) {
+            models.entry(model).or_default().push((d.transport, i, suffix));
+        }
+    }
+    let mut left: Vec<_> = (0..all.len()).collect();
+    for modes in models.values_mut() {
+        if modes.len() < 2 || !modes.iter().any(|m| m.2) {
+            continue;
+        }
+        modes.sort_by_key(|m| m.0);
+        // Two of one model in the same mode make a name match ambiguous.
+        if modes.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            continue;
+        }
+        modes.pop(); // Keep the preferred mode.
+        left.retain(|&i| !modes.iter().any(|m| m.1 == i));
+    }
+    // Reserve one place each for mouse and sound, then preserve the order of the other survivors.
+    let mut chosen = vec![];
+    for mouse in [true, false] {
+        let fits = |i: usize| if mouse { all[i].0.kind == DeviceKind::Mouse } else { all[i].1 };
+        if let Some(at) = (0..left.len()).filter(|&j| fits(left[j])).min_by_key(|&j| all[left[j]].0.percent) {
+            chosen.push(left.remove(at));
+        }
+    }
+    while chosen.len() + left.len() > 3 {
+        let fullest = (0..left.len()).max_by_key(|&j| all[left[j]].0.percent).unwrap();
+        left.remove(fullest);
+    }
+    chosen.into_iter().chain(left).map(|i| all[i].0.clone()).collect()
 }
 
 #[cfg(test)]
@@ -217,6 +302,48 @@ mod tests {
     fn three_rings_at_most_and_never_without_the_emptiest() {
         let d = |name: &str, connected, battery| Bluetooth { name: name.into(), connected, battery, ..Default::default() };
         let all = [d("a", true, Some(90)), d("b", true, Some(12)), d("c", true, None), d("d", true, Some(100)), d("e", true, Some(50)), d("f", false, Some(1))];
-        assert_eq!(rings(&all).iter().map(|(d, v)| (d.name.as_str(), *v)).collect::<Vec<_>>(), [("a", 90), ("b", 12), ("e", 50)]);
+        assert_eq!(peripheral_rings(&all, &[]).iter().map(|d| (d.name.as_str(), d.percent)).collect::<Vec<_>>(), [("a", 90), ("b", 12), ("e", 50)]);
+    }
+    fn mouse(name: &str, transport: Transport) -> HidDevice {
+        HidDevice { id: name.into(), name: name.into(), kind: DeviceKind::Mouse, transport, connected: true, battery: Some(80), charging: Some(transport == Transport::Wired) }
+    }
+    fn bt(name: &str, kind: DeviceKind, percent: u8) -> Bluetooth {
+        Bluetooth { name: name.into(), kind, connected: true, battery: Some(percent), ..Default::default() }
+    }
+    #[test]
+    fn usb_without_bluetooth_and_mouse_mode_preference() {
+        let mut hid = vec![mouse("FLOW PRO_2.4G", Transport::Wireless24)];
+        assert_eq!(peripheral_rings(&[], &hid)[0].percent, 80);
+        let paired = [bt("flow pro_BT", DeviceKind::Mouse, 5)];
+        let rings = peripheral_rings(&paired, &hid);
+        assert_eq!(rings.len(), 1);
+        assert_eq!(rings[0].transport, Transport::Wireless24);
+        hid.push(mouse("Flow Pro_Wired", Transport::Wired));
+        let rings = peripheral_rings(&paired, &hid);
+        assert_eq!(rings.len(), 1);
+        assert_eq!((rings[0].transport, rings[0].charging), (Transport::Wired, Some(true)));
+        hid[0].connected = false;
+        hid[1].battery = None;
+        assert!(peripheral_rings(&[], &hid).is_empty());
+    }
+    #[test]
+    fn only_unambiguous_mouse_modes_match() {
+        use DeviceKind::*;
+        let hid = [mouse("Flow 2.4G", Transport::Wireless24)];
+        let paired = bt("FLOW BT", Mouse, 30);
+        assert_eq!(peripheral_rings(std::slice::from_ref(&paired), &hid).len(), 1);
+        assert_eq!(peripheral_rings(&[paired.clone(), paired], &hid).len(), 3);
+        assert_eq!(peripheral_rings(&[bt("Flow Pro_BT", Mouse, 10), bt("Flow_BT", Keyboard, 20)], &hid).len(), 3);
+        assert_eq!(peripheral_rings(&[bt("_BT", Mouse, 5)], &[mouse("_USB", Transport::Wired)]).len(), 2);
+        assert_eq!(peripheral_rings(&[bt("Flow", Mouse, 5)], &[mouse("Flow_USB", Transport::Wired)]).len(), 1);
+    }
+    #[test]
+    fn mouse_and_audio_get_first_choice() {
+        use DeviceKind::*;
+        let mut audio = bt("Buds", Other, 60);
+        audio.audio = true;
+        let paired = [bt("USTA", Phone, 2), bt("Keys", Keyboard, 1), bt("Ear", Headphones, 89), bt("Desk", Mouse, 99), audio];
+        let rings = peripheral_rings(&paired, &[mouse("Flow", Transport::Wireless24)]);
+        assert_eq!(rings.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Flow", "Buds", "Keys"]);
     }
 }

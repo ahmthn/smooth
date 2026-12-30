@@ -73,7 +73,11 @@ impl Pipe {
 
     fn server(name: &HSTRING) -> Option<Self> {
         unsafe {
-            let h = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 16, 65536, 16384, 0, None);
+            let create = |access| CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 16, 65536, 16384, 0, access);
+            #[cfg(not(test))]
+            let h = create(None);
+            #[cfg(test)]
+            let h = tests::local_pipe(create);
             (!h.is_invalid()).then(|| Self(OwnedHandle::from_raw_handle(h.0)))
         }
     }
@@ -348,6 +352,36 @@ pub fn poke_pipe(pipe_name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Security::*;
+
+    // A restricted test runner may create a pipe whose default ACL denies its own client writes.
+    // Give just this logon session access to the temporary test endpoint.
+    pub(super) fn local_pipe(create: impl FnOnce(Option<*const SECURITY_ATTRIBUTES>) -> HANDLE) -> HANDLE {
+        use windows::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
+            let token = windows::core::Owned::new(token);
+            if IsTokenRestricted(*token).is_err() {
+                return create(None);
+            }
+            let mut groups = [0usize; 32];
+            GetTokenInformation(*token, TokenLogonSid, Some(groups.as_mut_ptr().cast()), size_of_val(&groups) as u32, &mut 0).unwrap();
+            let logon = &*groups.as_ptr().cast::<TOKEN_GROUPS>();
+            assert_eq!(logon.GroupCount, 1);
+            let mut storage = [0u32; 32];
+            let acl = storage.as_mut_ptr().cast::<ACL>();
+            InitializeAcl(acl, size_of_val(&storage) as u32, ACL_REVISION).unwrap();
+            AddAccessAllowedAce(acl, ACL_REVISION, (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0, logon.Groups[0].Sid).unwrap();
+            let mut descriptor = SECURITY_DESCRIPTOR::default();
+            let sd = PSECURITY_DESCRIPTOR((&raw mut descriptor).cast());
+            InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION).unwrap();
+            SetSecurityDescriptorDacl(sd, true, Some(acl), false).unwrap();
+            let access = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd.0, ..Default::default() };
+            create(Some(&access))
+        }
+    }
 
     #[test]
     fn scoped_pipe_names_do_not_collide_with_standalone_ultrass() {

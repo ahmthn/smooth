@@ -456,8 +456,8 @@ fn paired() -> Vec<Bluetooth> {
         Ok(all.into_iter().filter_map(one).collect())
     };
     let all: Vec<Paired> = sorts().into_iter().flat_map(|(le, s)| ask(le, s).unwrap_or_default()).collect();
-    let levels = if all.iter().any(|d| d.connected) { levels().unwrap_or_default() } else { vec![] };
     let sound: Vec<_> = headset::ends().iter().map(|e| (e.of, e.open)).collect();
+    let levels = if all.iter().any(|d| d.connected) || sound.iter().any(|e| e.1) { levels().unwrap_or_default() } else { vec![] };
     devices(all, &levels, &sound)
 }
 /// What Windows knows about batteries hangs on the devices its drivers have made: of headsets, and of what has the battery

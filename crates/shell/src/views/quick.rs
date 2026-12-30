@@ -2,6 +2,7 @@
 use super::bar::{battery_color, battery_glyph, device_color, device_glyph, net_glyph, percent, volume_glyph};
 use crate::state::*;
 use crate::ui::*;
+use smooth_core::bluetooth::{HidDevice, PeripheralBattery, Transport};
 use smooth_core::config::{Theme, Tile};
 use smooth_core::i18n::{pair, tr};
 use smooth_core::{rect, Rect};
@@ -700,6 +701,31 @@ fn dial(st: &State) -> Act {
     }
 }
 
+fn paired(st: &State) -> &[Bluetooth] {
+    if st.net.bluetooth == Some(true) {
+        &st.net.devices
+    } else {
+        &[]
+    }
+}
+
+fn peripherals(st: &State) -> impl Iterator<Item = &HidDevice> {
+    st.hid_devices.iter().filter(|d| d.connected)
+}
+
+fn connection(d: &HidDevice) -> String {
+    let mode = match d.transport {
+        Transport::Wireless24 => tr("2.4 GHz"),
+        Transport::Wired => tr("USB"),
+        Transport::Bluetooth => "Bluetooth",
+    };
+    if d.charging == Some(true) {
+        format!("{mode} · {}", tr("Charging"))
+    } else {
+        mode.into()
+    }
+}
+
 fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let st = ui.st;
     let on = st.net.bluetooth.unwrap_or(false);
@@ -707,12 +733,11 @@ fn bluetooth(ui: &mut Ui, mut a: Rect) {
     let foot = a.cut_bottom(36.0);
     ui.button(foot, Some(g::ADD), tr("Devices"), Kind::Normal, Act::Url(DEVICES.into()));
     a.cut_bottom(10.0);
-    if !on {
-        ui.empty(a, g::BLUETOOTH, tr("Bluetooth is off"), "");
-    } else if st.net.devices.is_empty() {
-        ui.empty(a, g::BLUETOOTH, tr("No paired devices"), "");
+    let rows = paired(st).len() + peripherals(st).count();
+    if rows == 0 {
+        ui.empty(a, g::BLUETOOTH, if on { tr("No paired devices") } else { tr("Bluetooth is off") }, "");
     } else {
-        ui.out.body = Some((a, st.net.devices.len() as f32 * 48.0));
+        ui.out.body = Some((a, rows as f32 * 48.0));
     }
 }
 
@@ -845,14 +870,18 @@ pub fn body(ui: &mut Ui, q: Quick) {
             }
         }
         Quick::Bluetooth => {
-            for d in &st.net.devices {
+            for d in peripherals(st) {
+                let r = a.cut_top(48.0).inset(0.0, 2.0);
+                line(ui, r, (Tile::Bluetooth, device_glyph(d.kind)), &d.name, (&connection(d), c.dim), true, d.battery_view(), None);
+            }
+            for d in paired(st) {
                 let r = a.cut_top(48.0).inset(0.0, 2.0);
                 let (sub, col) = match st.net.asked(d) {
                     Some(a) if !a.failed => (under_way(a.connect), c.dim),
                     Some(a) => (if a.connect { tr("Could not connect") } else { tr("That did not work") }, c.warn),
                     None => (if d.connected { tr("Connected") } else { tr("Paired") }, c.dim),
                 };
-                line(ui, r, (Tile::Bluetooth, device_glyph(d.kind)), &d.name, (sub, col), d.connected, d.battery, device(st, d));
+                line(ui, r, (Tile::Bluetooth, device_glyph(d.kind)), &d.name, (sub, col), d.connected, d.battery_view(), device(st, d));
             }
         }
         Quick::Vpn => {
@@ -919,7 +948,7 @@ fn under_way(connect: bool) -> &'static str {
 }
 /// Something that can be connected, and how things stand. Without anything to do it is left alone.
 #[allow(clippy::too_many_arguments)]
-fn line(ui: &mut Ui, r: Rect, (t, glyph): (Tile, char), name: &str, (sub, col): (&str, smooth_core::color::Color), on: bool, battery: Option<u8>, act: Option<Act>) {
+fn line(ui: &mut Ui, r: Rect, (t, glyph): (Tile, char), name: &str, (sub, col): (&str, smooth_core::color::Color), on: bool, battery: Option<PeripheralBattery>, act: Option<Act>) {
     let c = ui.c;
     let mut q = r.inset(12.0, 0.0);
     ui.p.icon(glyph, q.cut_left(20.0), 15.0, if on { c.accent } else { c.dim });
@@ -937,7 +966,7 @@ fn line(ui: &mut Ui, r: Rect, (t, glyph): (Tile, char), name: &str, (sub, col): 
     }
     if let Some(b) = battery {
         q.cut_right(if act.is_some() { 10.0 } else { 0.0 });
-        ui.right(&smooth_core::i18n::percent(b), q.cut_right(44.0), 12.5, 600, device_color(b, &c));
+        ui.right(&smooth_core::i18n::percent(b.percent), q.cut_right(44.0), 12.5, 600, device_color(b.percent, b.charging, &c));
     }
     q.cut_right(8.0);
     ui.text(name, rect(q.x, q.y + 4.0, q.w, 20.0), 13.0, 600, c.text);
@@ -988,6 +1017,37 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_rows_are_read_only_even_with_bluetooth_off() {
+        use crate::ui::tests::{screen, state, Easel};
+        use smooth_core::bluetooth::DeviceKind;
+        let (easel, mut st, ctx) = (Easel::new(), state(), screen(1080.0));
+        st.cfg.status.devices = false;
+        st.net.devices = vec![Bluetooth { name: "Air3".into(), container: 7, connected: true, audio: true, battery: Some(89), ..Default::default() }];
+        let mouse = HidDevice { id: "a".into(), name: "Mouse".into(), kind: DeviceKind::Mouse, transport: Transport::Wireless24, connected: true, battery: Some(80), charging: Some(false) };
+        assert_eq!(connection(&mouse), tr("2.4 GHz"));
+        st.hid_devices = vec![mouse.clone(), HidDevice { id: "b".into(), connected: false, ..mouse }];
+        let panel = |st: &State| easel.draw(st, ctx, size(st, ctx, Quick::Bluetooth), |ui| draw(ui, Quick::Bluetooth));
+        for radio in [None, Some(false), Some(true)] {
+            st.net.bluetooth = radio;
+            let (area, height) = panel(&st).body.unwrap();
+            let on = radio == Some(true);
+            assert_eq!(height, if on { 96.0 } else { 48.0 });
+            let rows = easel.draw(&st, ctx, (area.w, height), |ui| body(ui, Quick::Bluetooth));
+            assert_eq!(rows.spots.len(), usize::from(on));
+            if on {
+                assert!(matches!(rows.spots[0].act, Act::Device(7, false)));
+                assert!(rows.spots[0].r.y >= 48.0);
+            }
+        }
+        st.hid_devices[0].transport = Transport::Wired;
+        st.hid_devices[0].charging = Some(true);
+        assert_eq!(connection(&st.hid_devices[0]), format!("USB · {}", tr("Charging")));
+        st.net.bluetooth = Some(false);
+        st.hid_devices.clear();
+        assert!(panel(&st).body.is_none());
+    }
 
     #[test]
     fn every_paired_device_answers_a_click() {

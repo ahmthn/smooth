@@ -29,7 +29,7 @@ use smooth_core::usage::{self, Turn};
 use smooth_core::{rect, Rect};
 use smooth_motion::{Motion, Speed, Style};
 use smooth_platform as os;
-use smooth_platform::{audio, badges, keyboard, keys, media, net, notify, power, stats, taskbar, tray, util, vault, wins};
+use smooth_platform::{audio, badges, hid_battery, keyboard, keys, media, net, notify, power, stats, taskbar, tray, util, vault, wins};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -117,6 +117,7 @@ pub enum Tick {
     Night,
     /// Read the batteries of the devices with a ring.
     Devices,
+    HidBattery,
     Weather,
     Calendars,
     Github,
@@ -217,20 +218,64 @@ fn replace_pictures(have: &mut HashMap<isize, Rc<Bitmap>>, new: Vec<(isize, os::
     !same
 }
 
-/// About the batteries of Bluetooth devices.
+/// Battery readers are needed only while their results are on show.
 struct Devices {
     /// Whether Windows tells about those that come and go.
     watched: bool,
-    /// One has come since they were read.
-    fresh: bool,
+    /// Delays after the first read while Windows catches up with a newly connected headset.
+    read: BatteryRead,
     /// When to read them again.
     next: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatteryRead {
+    First,
+    Retry,
+    Last,
+    Regular,
+}
+
+impl BatteryRead {
+    fn next(self) -> (Self, u64) {
+        match self {
+            Self::First => (Self::Retry, 5),
+            Self::Retry => (Self::Last, 15),
+            Self::Last | Self::Regular => (Self::Regular, 300),
+        }
+    }
+
+    fn done(self, devices: &[net::Bluetooth]) -> bool {
+        matches!(self, Self::Retry | Self::Last) && audio_ready(devices)
+    }
+}
+
+fn audio_ready(devices: &[net::Bluetooth]) -> bool {
+    let mut audio = devices.iter().filter(|d| d.connected && d.is_audio()).peekable();
+    // A new output may not have reached Bluetooth at all yet.
+    audio.peek().is_some() && audio.all(|d| d.battery.is_some())
+}
+
+fn output_label(name: &str, devices: &[net::Bluetooth]) -> String {
+    // Windows often calls an output "Headphones (Name)".
+    let output = name.trim().to_lowercase();
+    let mut matches = devices.iter().filter(|d| {
+        let model = d.name.trim().to_lowercase();
+        d.connected && !model.is_empty() && (output == model || output.contains(&format!("({model})")))
+    });
+    if let Some(d) = matches.next() {
+        if let Some(level) = d.battery.filter(|_| matches.next().is_none()) {
+            return format!("{name} · {}", smooth_core::i18n::percent(level));
+        }
+    }
+    name.into()
 }
 
 pub struct Services {
     pub audio: Sender<audio::Cmd>,
     pub media: Sender<media::Cmd>,
     pub net: Sender<net::Cmd>,
+    hid: Sender<hid_battery::Cmd>,
     /// While something needs them.
     pub notes: Option<Sender<notify::Cmd>>,
     /// The same for the numbers on the icons.
@@ -449,12 +494,15 @@ fn shared(apps: &[os::apps::App]) -> Vec<&str> {
 impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
-        let config_at = written(&file(CONFIG));
-        let mut cfg = Config::load(&file(CONFIG));
+        let (mut cfg, migrated) = Config::load_with_migrations(&file(CONFIG));
         let data_dir = util::data_dir();
-        if crate::tools::settings::migrate_legacy_settings(&mut cfg, &data_dir) && cfg.save(&file(CONFIG)).is_ok() {
-            crate::tools::settings::mark_settings_migrated(&data_dir);
+        let tools_migrated = crate::tools::settings::migrate_legacy_settings(&mut cfg, &data_dir);
+        if migrated || tools_migrated {
+            if cfg.save(&file(CONFIG)).is_ok() && tools_migrated {
+                crate::tools::settings::mark_settings_migrated(&data_dir);
+            }
         }
+        let config_at = written(&file(CONFIG));
         if cfg.capture.enabled || cfg.keyboard.enabled || cfg.zoom.enabled {
             crate::tools::settings::sync_runtime_settings(&cfg, &data_dir);
         }
@@ -482,6 +530,7 @@ impl App {
             audio: audio::start(link.post(Msg::Sound)),
             media: media::start(link.post(Msg::Track), link.post(Msg::Players)),
             net: net::start(link.post(Msg::Net), link.post(|()| Msg::Device)),
+            hid: hid_battery::start(host, link.post(Msg::HidDevices)),
             notes: st.cfg.reads_notifications().then(|| notify::start(link.post(Msg::Notes))),
             badges: st.cfg.bar.badges.then(|| badges::start(link.post(Msg::Numbers))),
             keyboard: None,
@@ -585,7 +634,7 @@ impl App {
             apps_at: None,
             apps_again: vec![],
             config_at,
-            devices: Devices { watched: false, fresh: false, next: Instant::now() },
+            devices: Devices { watched: false, read: BatteryRead::Regular, next: Instant::now() },
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
             tool_capture: None,
@@ -1109,11 +1158,19 @@ impl App {
                 self.dirty |= topic::POWER;
             }
             Tick::Devices => {
-                let _ = self.to.net.send(net::Cmd::Devices);
-                // A headset only tells its battery some time after it has connected.
-                let secs = if std::mem::take(&mut self.devices.fresh) { 15 } else { 600 };
+                // The worker suppresses unchanged snapshots, so also check before a short retry.
+                if self.devices.read.done(&self.st.net.devices) {
+                    self.devices.read = BatteryRead::Regular;
+                } else {
+                    let _ = self.to.net.send(net::Cmd::Devices);
+                }
+                let (read, secs) = self.devices.read.next();
+                self.devices.read = read;
                 self.devices.next = Instant::now() + Duration::from_secs(secs);
                 self.look_at_devices();
+            }
+            Tick::HidBattery => {
+                let _ = self.to.hid.send(hid_battery::Cmd::Refresh);
             }
             Tick::Weather => {
                 if let Some(t) = &self.st.cfg.weather.town {
@@ -1285,7 +1342,13 @@ impl App {
                 self.after(Tick::Display, 400);
             }
             Ev::Display => self.after(Tick::Display, 400),
-            Ev::Plugged => self.after(Tick::Drives, 500),
+            Ev::Plugged => {
+                self.after(Tick::Drives, 500);
+                if self.devices.watched {
+                    self.later(Tick::HidBattery, 500);
+                    self.device_came(1500);
+                }
+            }
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
@@ -1294,6 +1357,7 @@ impl App {
                 }
                 let _ = self.to.net.send(net::Cmd::Refresh);
                 self.device_came(3000);
+                self.after(Tick::HidBattery, 2000);
                 self.power();
                 self.refresh_power();
             }
@@ -1422,21 +1486,25 @@ impl App {
     }
     /// One has connected or left, or may have. See to it after `ms`.
     fn device_came(&mut self, ms: u64) {
-        (self.devices.next, self.devices.fresh) = (Instant::now() + Duration::from_millis(ms), true);
+        self.devices.next = Instant::now() + Duration::from_millis(ms);
+        self.devices.read = BatteryRead::First;
         self.cancel(Tick::Devices);
         self.look_at_devices();
     }
     /// The rings for batteries hear at once who comes and goes. What is left in them is read now and then, while they are seen.
     fn look_at_devices(&mut self) {
-        let on = self.st.cfg.status.devices && self.visible;
+        let panel = matches!(self.panel(), Some(What::Quick(Quick::Bluetooth)));
+        let on = panel || (self.st.cfg.status.devices && self.shows(|i| i == Island::Status) && !self.game);
         if on != self.devices.watched {
             (self.devices.watched, self.devices.next) = (on, Instant::now());
             let _ = self.to.net.send(net::Cmd::WatchDevices(on));
+            let _ = self.to.hid.send(hid_battery::Cmd::SetActive(on));
         }
-        if on && self.shows(|i| i == Island::Status) && !self.game {
+        if on {
             self.at(Tick::Devices, self.devices.next);
         } else {
             self.cancel(Tick::Devices);
+            self.cancel(Tick::HidBattery);
         }
     }
     /// See what is plugged in, if anybody wants to know.
@@ -1657,7 +1725,9 @@ impl App {
                     // The first news only says how things are.
                     let there = std::mem::replace(&mut self.output, self.st.sound.device.clone());
                     if let Some(d) = self.st.sound.devices.iter().find(|d| !there.is_empty() && d.id != there && d.id == self.st.sound.device) {
-                        let (glyph, name) = (if d.headphones { g::HEADPHONES } else { g::SPEAKER }, d.name.clone());
+                        let glyph = if d.headphones { g::HEADPHONES } else { g::SPEAKER };
+                        let name = output_label(&d.name, &self.st.net.devices);
+                        self.device_came(1500);
                         self.hint(glyph, &name, "");
                     }
                     if turned && self.bubble.1.volume(Instant::now()) {
@@ -1676,13 +1746,26 @@ impl App {
                     self.brightness_shown(v);
                 }
             }
+            Msg::HidDevices(devices) => {
+                if st.hid_devices != devices {
+                    st.hid_devices = devices;
+                    self.dirty |= topic::NET;
+                }
+            }
             Msg::Net(mut n) => {
                 if n.switched != self.switched {
                     n.keep_switches(&st.net);
                 }
+                let ready = self.devices.read.done(&n.devices);
                 if st.net != n {
                     st.net = n;
                     self.dirty |= topic::NET;
+                }
+                if ready {
+                    self.devices.read = BatteryRead::Regular;
+                    self.devices.next = Instant::now() + Duration::from_secs(300);
+                    self.cancel(Tick::Devices);
+                    self.look_at_devices();
                 }
             }
             Msg::Screens(v) => {
@@ -3075,6 +3158,9 @@ impl App {
                     Quick::Wifi | Quick::Bluetooth => {
                         self.forget_password();
                         self.after(Tick::Rescan, 0);
+                        if *q == Quick::Bluetooth && self.devices.watched {
+                            let _ = self.to.hid.send(hid_battery::Cmd::Refresh);
+                        }
                     }
                     Quick::Main => {
                         self.look_for_drives();
@@ -4077,6 +4163,36 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_reads_wait_for_all_connected_outputs() {
+        use BatteryRead::*;
+        assert_eq!(First.next(), (Retry, 5));
+        assert_eq!(Retry.next(), (Last, 15));
+        assert_eq!(Last.next(), (Regular, 300));
+        assert_eq!(Regular.next(), (Regular, 300));
+        let mut devices = [net::Bluetooth { connected: true, audio: true, battery: Some(89), ..Default::default() }, net::Bluetooth::default()];
+        assert!(!Retry.done(&[]));
+        assert!(!First.done(&devices));
+        assert!(Retry.done(&devices));
+        devices[1].connected = true;
+        assert!(Last.done(&devices));
+        devices[1].kind = smooth_core::bluetooth::DeviceKind::Headphones;
+        assert!(!Retry.done(&devices));
+        devices[1].battery = Some(45);
+        assert!(Last.done(&devices));
+    }
+
+    #[test]
+    fn output_hint_uses_only_an_unambiguous_connected_battery() {
+        let mut buds = net::Bluetooth { name: "Air3".into(), audio: true, connected: true, battery: Some(89), ..Default::default() };
+        let label = "Headphones (AIR3)";
+        assert_eq!(output_label(label, &[buds.clone()]), format!("{label} · {}", smooth_core::i18n::percent(89)));
+        assert_eq!(output_label("Air3 Pro", &[buds.clone()]), "Air3 Pro");
+        assert_eq!(output_label(label, &[buds.clone(), buds.clone()]), label);
+        buds.connected = false;
+        assert_eq!(output_label(label, &[buds]), label);
+    }
 
     #[test]
     fn a_bar_next_to_a_game_is_still_measured() {

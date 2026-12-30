@@ -3,6 +3,15 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.6
+
+### New & Improved
+
+- **Automatic wireless mouse & headset battery display**: Added native Win32 HID battery monitoring for Compx 2.4 GHz / wired mice (`VID_3554`, `FLOW PRO`) alongside Bluetooth headphones and peripherals, with safe overlapped `CancelIoEx` I/O, sleep-mode caching, and zero extra crate dependencies.
+- **Always-visible status bar badges**: Enabled `status.devices` by default (with a one-time non-destructive migration via `status.devices_version` that respects future opt-outs) and upgraded bar device rings to show crisp percentage readouts, charging colors, and smart Mouse + Headphones prioritization (up to 3 devices). Works even when Bluetooth is off.
+- **Instant wireless headset detection**: Reordered Bluetooth audio endpoint checks ahead of PnP battery lookups, wired `WM_DEVICECHANGE` and audio output switches into staggered battery retries (`1.5s / 5s / 15s`, cancelled early once ready), and enriched output switch pill hints with live battery `%`.
+- **Quick Settings & Settings polish**: Added read-only USB / 2.4 GHz device rows (with charging status) to the Bluetooth/Devices panel even when Bluetooth is off, exposed the device battery toggle and percentage picker on desktop PCs without Bluetooth/laptop batteries, and updated translations.
+
 ## 0.7.5
 
 ### New & Improved

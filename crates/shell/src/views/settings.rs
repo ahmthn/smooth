@@ -888,16 +888,14 @@ fn islands(l: &mut List) {
     symbol(l, tr("Sound"), Symbol::Sound);
     if st.battery.is_some() {
         symbol(l, tr("Battery"), Symbol::Battery);
-        if cfg.status.shows(Symbol::Battery) {
-            l.pick(
-                tr("Battery percentage"),
-                &tr("Low is {} or less").replace("{}", &percent(Status::LOW)),
-                picks!(cfg.status.battery_percent, status.battery_percent; tr("Always") => Percentage::Always, tr("When low") => Percentage::Low, tr("Never") => Percentage::Never),
-            );
-        }
     }
-    if st.net.bluetooth.is_some() {
-        l.toggle(tr("Batteries of devices"), tr("A small ring for each one that is connected over Bluetooth"), cfg.status.devices, |c| c.status.devices ^= true);
+    l.toggle(tr("Batteries of devices"), tr("Connected mice, headphones, and Bluetooth devices"), cfg.status.devices, |c| c.status.devices ^= true);
+    if st.battery.is_some() || cfg.status.devices {
+        l.pick(
+            tr("Battery percentage"),
+            &tr("Low is {} or less").replace("{}", &percent(Status::LOW)),
+            picks!(cfg.status.battery_percent, status.battery_percent; tr("Always") => Percentage::Always, tr("When low") => Percentage::Low, tr("Never") => Percentage::Never),
+        );
     }
     if !super::bar::opens_quick(st) {
         l.note(tr("Right-click the bar to open the quick settings."));
@@ -1584,6 +1582,7 @@ mod tests {
             "general.name",
             "general.welcomed",
             "quick.layout_version",
+            "status.devices_version",
             "games.exes",
             "bar.pins",
             "bar.start_pins",

@@ -674,6 +674,7 @@ pub struct State {
     pub sound: os::audio::Sound,
     pub mixer: bool,
     pub net: os::net::Net,
+    pub hid_devices: Vec<os::hid_battery::HidDevice>,
     pub battery: Option<os::power::Battery>,
     /// Not 0 while Windows saves energy, see `Ev::Saver`.
     pub saver: u8,
@@ -898,6 +899,7 @@ impl State {
             sound: Default::default(),
             mixer: false,
             net: Default::default(),
+            hid_devices: vec![],
             battery: None,
             saver: 0,
             can_hibernate: false,

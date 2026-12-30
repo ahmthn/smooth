@@ -847,6 +847,8 @@ impl Bar {
     }
 }
 
+pub const STATUS_DEVICES_VERSION: u8 = 1;
+
 /// What the island with the clock shows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -859,8 +861,10 @@ pub struct Status {
     pub calendar: bool,
     pub hidden: Vec<Symbol>,
     pub battery_percent: Percentage,
-    /// A ring for the battery of each Bluetooth device that is connected.
+    /// Battery rings for connected peripherals.
     pub devices: bool,
+    #[serde(default)]
+    pub devices_version: u8,
     pub keyboard: Shows,
     /// The pill names the new language when it changes.
     pub keyboard_pill: bool,
@@ -1224,7 +1228,8 @@ impl Default for Status {
             calendar: false,
             hidden: vec![],
             battery_percent: Percentage::Always,
-            devices: false,
+            devices: true,
+            devices_version: STATUS_DEVICES_VERSION,
             keyboard: Shows::Auto,
             keyboard_pill: true,
         }
@@ -1357,7 +1362,10 @@ impl Ai {
 impl Config {
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
-        let Ok(t) = text.parse::<toml::Table>() else { return Config::default() };
+        Self::parse_with_migrations(text).0
+    }
+    fn parse_with_migrations(text: &str) -> (Config, bool) {
+        let Ok(t) = text.parse::<toml::Table>() else { return (Config::default(), false) };
         fn section<T: for<'a> Deserialize<'a> + Default + Serialize>(t: &toml::Table, k: &str) -> T {
             let Some(v) = t.get(k) else { return T::default() };
             if let Ok(x) = v.clone().try_into() {
@@ -1423,7 +1431,8 @@ impl Config {
         }
         // Up to 0.7.2 the default 2x2 wide grid had Sound instead of Hotspot.
         // Migrate untouched default wide grids once (even if small tiles were customized); leave custom wide layouts alone.
-        if t.get("quick").is_some_and(|q| q.get("layout_version").is_none()) {
+        let old_layout = t.get("quick").is_some_and(|q| q.get("layout_version").is_none());
+        if old_layout {
             let wide: Vec<Tile> = c.quick.tiles.iter().copied().filter(|tile| tile.wide()).collect();
             if wide == LEGACY_WIDE_072 {
                 for tile in &mut c.quick.tiles {
@@ -1434,12 +1443,18 @@ impl Config {
             }
             c.quick.layout_version = QUICK_LAYOUT_VERSION;
         }
+        // The old default was off. Once stamped, even an explicit opt-out survives upgrades.
+        let old_devices = !t.contains_key("status") || c.status.devices_version < STATUS_DEVICES_VERSION;
+        if old_devices {
+            c.status.devices = true;
+            c.status.devices_version = STATUS_DEVICES_VERSION;
+        }
         // Up to 0.6 a week began on Monday or on Sunday, whatever Windows said.
         if let Some(monday) = t.get("general").filter(|g| g.get("week").is_none()).and_then(|g| g.get("week_starts_monday")?.as_bool()) {
             c.general.week = if monday { Week::Monday } else { Week::Sunday };
         }
         c.repair();
-        c
+        (c, old_layout || old_devices)
     }
     /// Without ours, those of Windows are all there is.
     pub fn hides_banners(&self) -> bool {
@@ -1519,12 +1534,16 @@ impl Config {
         c
     }
     pub fn load(path: &Path) -> Config {
-        let Some(t) = crate::store::read(path) else { return Config::default() };
+        Self::load_with_migrations(path).0
+    }
+    /// Whether the existing file needs its one-time migrations written back.
+    pub fn load_with_migrations(path: &Path) -> (Config, bool) {
+        let Some(t) = crate::store::read(path) else { return (Config::default(), false) };
         if t.parse::<toml::Table>().is_err() {
             // A slip made by hand would otherwise be lost for good with the next change.
             let _ = std::fs::copy(path, path.with_extension("broken.toml"));
         }
-        Config::parse(&t)
+        Self::parse_with_migrations(&t)
     }
     /// What the settings file says.
     pub fn text(&self) -> std::io::Result<String> {
@@ -1538,6 +1557,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peripheral_batteries_are_enabled_once() {
+        assert!(Status::default().devices);
+        for old in ["[general]", "[status]\ndevices = false", "[status]\ndevices_version = 0\ndevices = false"] {
+            let (mut cfg, changed) = Config::parse_with_migrations(old);
+            assert!(changed && cfg.status.devices);
+            assert_eq!(cfg.status.devices_version, STATUS_DEVICES_VERSION);
+            cfg.status.devices = false;
+            let (saved, changed) = Config::parse_with_migrations(&cfg.text().unwrap());
+            assert!(!changed && !saved.status.devices);
+        }
+        for version in [1, 2] {
+            for on in [false, true] {
+                let (cfg, changed) = Config::parse_with_migrations(&format!("[status]\ndevices_version = {version}\ndevices = {on}"));
+                assert!(!changed);
+                assert_eq!((cfg.status.devices_version, cfg.status.devices), (version, on));
+            }
+        }
+        assert!(!Config::parse_with_migrations("broken [").1);
+    }
     #[test]
     fn a_reset_touches_only_what_it_names() {
         let mut c = Config::default();
