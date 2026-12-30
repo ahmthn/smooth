@@ -536,9 +536,9 @@ pub fn english(shown: &str) -> Option<&'static str> {
         .map(|(en, _)| *en)
         .or_else(|| (cur.code == "tr").then(|| CUSTOM_TR.iter().find(|(_, v)| *v == shown).map(|(k, _)| *k)).flatten())
 }
-/// Whether every language other than English has this text.
+/// Whether every language other than English has this text (or it is in our fork-specific Turkish catalog).
 pub fn known(en: &str) -> bool {
-    LOCALES.iter().skip(1).all(|l| l.texts().one.contains_key(en))
+    LOCALES.iter().skip(1).all(|l| l.texts().one.contains_key(en)) || CUSTOM_TR.iter().any(|(k, _)| *k == en)
 }
 
 /// What to understand: English, the language in use, and those the user has a keyboard for.

@@ -278,6 +278,8 @@ pub struct Overlay {
     hide_at: Option<Instant>,
     /// The showing window is gone from the screen.
     out: bool,
+    /// Temporarily hidden while an integrated screen capture grabs the desktop.
+    capture_suspended: bool,
 }
 
 impl Overlay {
@@ -359,6 +361,7 @@ impl Overlay {
             guest: 0,
             hide_at: None,
             out: false,
+            capture_suspended: false,
         };
         if !covered {
             win::visible(show, true);
@@ -1278,6 +1281,27 @@ impl Overlay {
             self.mask(st);
         }
         news
+    }
+    /// Hides both overlay HWNDs synchronously before an integrated screen capture.
+    pub fn suspend_for_capture(&mut self) {
+        self.capture_suspended = true;
+        win::visible(self.input, false);
+        win::visible(self.show, false);
+    }
+    /// Restores overlay visibility faithfully after a screen capture finishes or recovers.
+    pub fn resume_after_capture(&mut self, st: &State) {
+        if !self.capture_suspended {
+            return;
+        }
+        self.capture_suspended = false;
+        let show_on = !self.out && (self.side != Side::Gone || self.hide_at.is_some());
+        win::visible(self.show, show_on);
+        win::visible(self.input, true);
+        self.mask(st);
+        if show_on {
+            self.lift_up(self.show);
+        }
+        self.lift_up(self.input);
     }
     /// Take the clicks of the whole screen, or only those on what is there. At once, and not with the next picture: what
     /// lies below must never be out of reach for longer than there is something to close.

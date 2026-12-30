@@ -758,6 +758,14 @@ impl App {
                 self.close(false);
                 crate::pick::colour(&self.link);
             }
+            Act::Tool(action) => {
+                self.close(false);
+                if self.st.cfg.capture.enabled {
+                    crate::tools::launch::spawn(action);
+                } else {
+                    self.say(tr("Screen tools"), tr("Enable screen tools in Settings first"));
+                }
+            }
             Act::Quit => self.quit(),
             Act::RestartExplorer => util::thread("explorer", || {
                 let mut pids: Vec<u32> = taskbar::explorer_bars().into_iter().map(wins::pid).collect();
@@ -1082,6 +1090,20 @@ impl App {
                 }
             }
             Field::Name | Field::Words | Field::Engine | Field::Github => self.set_field(None),
+            Field::KeySrc | Field::KeyDst => {
+                let src = self.st.draft(Field::KeySrc).trim().to_string();
+                let dst = self.st.draft(Field::KeyDst).trim().to_string();
+                if smooth_platform::keys::hotkeys::parse_hotkey(&src).is_some() && smooth_platform::keys::hotkeys::parse_hotkey(&dst).is_some() {
+                    self.set(|c| {
+                        c.keyboard.mappings.push(smooth_core::tools_config::KeyMapRule { src, dst, enabled: true });
+                    });
+                    self.st.drafts.remove(&Field::KeySrc);
+                    self.st.drafts.remove(&Field::KeyDst);
+                    self.set_field(None);
+                } else {
+                    self.say(tr("Invalid key mapping"), tr("Example: <multiply> and <delete>"));
+                }
+            }
         }
     }
     /// Fields that hold a setting take effect when they are left.

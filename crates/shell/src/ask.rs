@@ -83,6 +83,101 @@ pub fn known(who: Who) -> (Option<Plan>, Outcome) {
     let m = MEMORY[who as usize].lock().unwrap();
     (m.plan.clone(), m.outcome)
 }
+
+/// Cached multi-plan state for Antigravity (`agy usage --json`), which returns
+/// separate Gemini and Claude/GPT model-group plans in one CLI call.
+struct AgyMemory {
+    at: Option<i64>,
+    fails: u32,
+    outcome: Outcome,
+    plans: Vec<Plan>,
+}
+static AGY: Mutex<AgyMemory> = Mutex::new(AgyMemory { at: None, fails: 0, outcome: Outcome::None, plans: vec![] });
+
+const AGY_TTL: i64 = 295;
+const AGY_FORCE_MIN: i64 = 15;
+
+impl AgyMemory {
+    fn backoff(&self) -> i64 {
+        match self.fails {
+            0 => AGY_TTL,
+            1 => 120,
+            2 => 300,
+            _ => 600,
+        }
+    }
+    fn due(&self, now: i64, by: Audience, force: bool) -> bool {
+        let elapsed = self.at.map(|t| now - t);
+        if force {
+            return elapsed.is_none_or(|d| !(0..AGY_FORCE_MIN).contains(&d));
+        }
+        match by {
+            Audience::Nobody => false,
+            Audience::Bar | Audience::Panel => {
+                let wait = if self.fails > 0 { self.backoff() } else if by == Audience::Bar { WATCH } else { AGY_TTL };
+                elapsed.is_none_or(|d| !(0..wait).contains(&d))
+            }
+        }
+    }
+}
+
+pub fn known_antigravity() -> (Vec<Plan>, Outcome) {
+    let m = AGY.lock().unwrap();
+    (m.plans.clone(), m.outcome)
+}
+
+pub fn forget_antigravity() {
+    let mut m = AGY.lock().unwrap();
+    *m = AgyMemory { at: None, fails: 0, outcome: Outcome::None, plans: vec![] };
+}
+
+pub fn ask_antigravity(by: Audience, force: bool) -> bool {
+    {
+        let mut m = AGY.lock().unwrap();
+        let now = util::now();
+        if !m.due(now, by, force) {
+            return false;
+        }
+        m.at = Some(now);
+    }
+    let answer = find_agy().ok_or(Outcome::Missing).and_then(|exe| antigravity(&exe, &util::data_dir(), PATIENCE));
+    let mut m = AGY.lock().unwrap();
+    match answer {
+        Ok(plans) if !plans.is_empty() => {
+            m.plans = plans;
+            m.fails = 0;
+            m.outcome = Outcome::Limits;
+        }
+        Ok(_) => {
+            m.fails = m.fails.saturating_add(1);
+            m.outcome = Outcome::Nothing;
+        }
+        Err(o) => {
+            m.fails = m.fails.saturating_add(1);
+            m.outcome = o;
+        }
+    }
+    true
+}
+
+fn antigravity(exe: &Path, dir: &Path, time: Duration) -> Result<Vec<Plan>, Outcome> {
+    let mut all = String::new();
+    let done = talk(exe, &["usage", "--json"], dir, time, None, |line| {
+        all += line;
+        all.push('\n');
+        Next::Listen
+    });
+    let plans = usage::own(&all, "antigravity", util::now());
+    match (plans.is_empty(), done) {
+        (true, Err(_) | Ok(false)) => Err(Outcome::Silent),
+        _ => Ok(plans),
+    }
+}
+
+fn find_agy() -> Option<PathBuf> {
+    let local = var("LOCALAPPDATA").map(|l| l.join(r"agy\bin\agy.exe"));
+    local.into_iter().chain(commands().into_iter().map(|d| d.join("agy.exe"))).find(|p| p.is_file())
+}
 /// It was switched off, or somebody else has signed in: the next question is the first again. Unless questions cost something.
 pub fn forget(who: Who) {
     let mut m = MEMORY[who as usize].lock().unwrap();

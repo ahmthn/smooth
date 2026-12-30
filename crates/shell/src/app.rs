@@ -128,6 +128,10 @@ pub enum Tick {
     Update,
     /// What an update has left behind can go.
     Clean,
+    /// Integrated screen capture lease watchdog.
+    ToolCaptureTimeout,
+    /// Auto-close panel after pointer leaves.
+    PanelLeave,
     Save,
     Restyle,
     /// The sliders for the place and the size of the bar are at rest.
@@ -406,6 +410,18 @@ pub struct App {
     memory: Memory,
     /// The pins the order of the apps was made for.
     pins_were: Vec<String>,
+    /// Active screen capture lease & overlay suspension state.
+    pub tool_capture: Option<crate::tools::capture::CaptureLease>,
+    /// Named pipe broker for integrated UltraSS processes (only active when capture is enabled).
+    tool_broker: Option<crate::tools::broker::BrokerHandle>,
+    /// Hardware-accelerated Shift+wheel desktop zoomer (only active when zoom is enabled).
+    pub zoomer: Option<os::zoom::Zoomer>,
+    /// Dedicated fine-wheel accumulator for overflowing apps island scroll.
+    pub apps_wheel: i32,
+    /// Auto-close panel hover tracking state.
+    pub panel_leave_armed: bool,
+    pub panel_typed: bool,
+    pub panel_left_at: Option<Instant>,
     quit: bool,
 }
 
@@ -434,7 +450,14 @@ impl App {
     pub fn new(run: Run) -> Result<App> {
         let _ = std::fs::create_dir_all(util::data_dir());
         let config_at = written(&file(CONFIG));
-        let cfg = Config::load(&file(CONFIG));
+        let mut cfg = Config::load(&file(CONFIG));
+        let data_dir = util::data_dir();
+        if crate::tools::settings::migrate_legacy_settings(&mut cfg, &data_dir) && cfg.save(&file(CONFIG)).is_ok() {
+            crate::tools::settings::mark_settings_migrated(&data_dir);
+        }
+        if cfg.capture.enabled || cfg.keyboard.enabled || cfg.zoom.enabled {
+            crate::tools::settings::sync_runtime_settings(&cfg, &data_dir);
+        }
         let look = util::system_look();
         win::register()?;
         let host = win::host()?;
@@ -565,8 +588,17 @@ impl App {
             devices: Devices { watched: false, fresh: false, next: Instant::now() },
             memory: store::load(&crate::update::memory_file()),
             pins_were: vec![],
+            tool_capture: None,
+            tool_broker: None,
+            zoomer: None,
+            apps_wheel: 0,
+            panel_leave_armed: false,
+            panel_typed: false,
+            panel_left_at: None,
             quit: false,
         };
+        a.sync_tools_services();
+        a.migrate_legacy_pins();
         a.tidy();
         if a.st.stash.forget_codes() {
             a.unsaved.stash = true;
@@ -1129,6 +1161,18 @@ impl App {
             }
             Tick::Clean if self.st.update.busy() => {}
             Tick::Clean => crate::update::clean(),
+            Tick::ToolCaptureTimeout => {
+                if crate::tools::capture::expire_if_due(&mut self.tool_capture, Instant::now()) {
+                    for s in &mut self.screens {
+                        s.resume_after_capture(&self.st);
+                    }
+                    if let Some(z) = self.zoomer.as_ref() {
+                        z.resume_after_capture();
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Tick::PanelLeave => self.check_panel_hover(),
             Tick::Save => self.save(),
             Tick::Reread => self.reread(),
             Tick::Restyle => self.restyle(),
@@ -1951,6 +1995,91 @@ impl App {
                 self.say(tr("The settings are loaded"), "");
             }
             Msg::Picked(p) => self.picked(p),
+            Msg::ToolPrepare { id, pid, reply } => {
+                if !crate::tools::capture::try_begin(&mut self.tool_capture, id, pid, Instant::now()) {
+                    let _ = reply.send(ultrass_protocol::CaptureMessage::Busy);
+                    return;
+                }
+                if self.st.toast.as_ref().is_some_and(|t| t.kind == Some(ultrass_protocol::NoticeKind::Countdown)) {
+                    self.st.toast = None;
+                    self.dirty |= topic::PILL | topic::NOTES;
+                }
+                if let Some(z) = self.zoomer.as_ref() {
+                    z.pause_for_capture();
+                }
+                for s in &mut self.screens {
+                    s.suspend_for_capture();
+                }
+                unsafe {
+                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+                }
+                if reply.send(ultrass_protocol::CaptureMessage::CaptureReady { id }).is_err() {
+                    self.tool_capture = None;
+                    for s in &mut self.screens {
+                        s.resume_after_capture(&self.st);
+                    }
+                    if let Some(z) = self.zoomer.as_ref() {
+                        z.resume_after_capture();
+                    }
+                    self.dirty |= topic::VIEW;
+                    return;
+                }
+                let cancel = crate::tools::capture::spawn_process_watcher(pid, id, self.link.clone());
+                if let Some(lease) = self.tool_capture.as_mut() {
+                    lease.set_watcher_cancel(cancel);
+                }
+                self.later(Tick::ToolCaptureTimeout, crate::tools::capture::LEASE_DURATION.as_millis() as u64);
+            }
+            Msg::ToolRenew { id, pid, reply } => {
+                if crate::tools::capture::renew(&mut self.tool_capture, pid, id, Instant::now()) {
+                    self.later(Tick::ToolCaptureTimeout, crate::tools::capture::LEASE_DURATION.as_millis() as u64);
+                    let _ = reply.send(ultrass_protocol::CaptureMessage::CaptureReady { id });
+                } else {
+                    let _ = reply.send(ultrass_protocol::CaptureMessage::CaptureFailed { id, reason: "Lease expired".into() });
+                }
+            }
+            Msg::ToolFinished { id, pid } => {
+                if crate::tools::capture::finish(&mut self.tool_capture, pid, id) {
+                    self.cancel(Tick::ToolCaptureTimeout);
+                    for s in &mut self.screens {
+                        s.resume_after_capture(&self.st);
+                    }
+                    if let Some(z) = self.zoomer.as_ref() {
+                        z.resume_after_capture();
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::ToolDisconnected { id, pid } => {
+                if crate::tools::capture::disconnect(&mut self.tool_capture, pid, id) {
+                    self.cancel(Tick::ToolCaptureTimeout);
+                    for s in &mut self.screens {
+                        s.resume_after_capture(&self.st);
+                    }
+                    if let Some(z) = self.zoomer.as_ref() {
+                        z.resume_after_capture();
+                    }
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::ToolSettingsChanged => {
+                if crate::tools::settings::import_runtime_settings(&mut self.st.cfg, &util::data_dir()) {
+                    self.unsaved.config = true;
+                    self.after(Tick::Save, 400);
+                    self.take_keys();
+                    self.sync_tools_services();
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::ToolNotify { id, title, detail, kind, duration_ms } => {
+                self.tool_toast(id, &title, &detail, kind, duration_ms);
+            }
+            Msg::ToolClearToast { id } => {
+                if self.st.toast.as_ref().is_some_and(|t| t.tool_id == Some(id)) {
+                    self.st.toast = None;
+                    self.dirty |= topic::PILL | topic::NOTES;
+                }
+            }
             Msg::Drives(d) => {
                 if self.st.drives != d {
                     self.st.drives = d;
@@ -2242,6 +2371,52 @@ impl App {
             self.volume_shown();
         }
     }
+    fn tools_key_config(&self) -> keys::ToolsKeyConfig {
+        let cfg = &self.st.cfg;
+        let cap = &cfg.capture;
+        let opt = |enabled: bool, raw: &str| (cap.enabled && enabled && !raw.trim().is_empty()).then(|| raw.to_string());
+        keys::ToolsKeyConfig {
+            spotify_enabled: cfg.spotify.enabled,
+            spotify_restore_volume: cfg.spotify.restore_volume,
+            remap_enabled: cfg.keyboard.enabled,
+            remap_paused: matches!(self.st.field, Some(Field::KeySrc | Field::KeyDst)),
+            remap_rules: cfg
+                .keyboard
+                .mappings
+                .iter()
+                .map(|m| keys::RemapRule { src: m.src.clone(), dst: m.dst.clone(), enabled: m.enabled })
+                .collect(),
+            hotkeys: keys::HotkeyBindings {
+                spotify_enabled: cfg.spotify.enabled,
+                region: opt(cap.hk_region_enabled, &cap.hk_region),
+                fullscreen: opt(cap.hk_full_enabled, &cap.hk_full),
+                window: opt(cap.hk_window_enabled, &cap.hk_window),
+                color: opt(cap.hk_color_enabled, &cap.hk_color),
+                scroll: opt(cap.hk_scroll_enabled, &cap.hk_scroll),
+                ocr: opt(cap.hk_ocr_enabled, &cap.hk_ocr),
+            },
+        }
+    }
+    fn sync_tools_services(&mut self) {
+        let on = !self.run.trial && !self.run.hands_off;
+        if on && self.st.cfg.capture.enabled {
+            if self.tool_broker.is_none() {
+                self.tool_broker = Some(crate::tools::broker::start(self.link.clone()));
+            }
+        } else {
+            self.tool_broker = None;
+        }
+        let zoom_on = on && !self.game && self.st.cfg.zoom.enabled;
+        let zoom_follow = self.st.cfg.zoom.follow_cursor;
+        if zoom_on {
+            match self.zoomer.as_ref() {
+                Some(z) => z.configure(true, zoom_follow),
+                None => self.zoomer = Some(os::zoom::Zoomer::start(true, zoom_follow)),
+            }
+        } else {
+            self.zoomer = None;
+        }
+    }
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
         let on = !self.run.trial && !self.game;
@@ -2260,7 +2435,17 @@ impl App {
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
         let locks = self.st.cfg.pill.changes;
         keys::LOCKS.store(on && locks, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks) {
+        let tools_keys = self.tools_key_config();
+        let need_tools_keys = tools_keys.spotify_enabled
+            || (tools_keys.remap_enabled && tools_keys.remap_rules.iter().any(|r| r.enabled))
+            || tools_keys.hotkeys.region.is_some()
+            || tools_keys.hotkeys.fullscreen.is_some()
+            || tools_keys.hotkeys.window.is_some()
+            || tools_keys.hotkeys.color.is_some()
+            || tools_keys.hotkeys.scroll.is_some()
+            || tools_keys.hotkeys.ocr.is_some();
+        keys::reconfigure(tools_keys);
+        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks || need_tools_keys) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2269,6 +2454,7 @@ impl App {
     /// Hide the taskbar, take the keys: whatever the settings say.
     pub fn take_over(&mut self) {
         self.take_keys();
+        self.sync_tools_services();
         let g = &self.st.cfg.general;
         let on = !self.run.trial;
         if on && g.replace_taskbar {
@@ -2669,6 +2855,70 @@ impl App {
         self.screens.iter().find(|s| s.m.id == id)
     }
 
+    fn auto_closable(what: &What) -> bool {
+        matches!(
+            what,
+            What::Home | What::Player | What::Calendar | What::Quick(_) | What::Widget(_) | What::Weather | What::Windows(_) | What::Shot | What::Code
+        )
+    }
+    fn panel_leave_paused(&self) -> bool {
+        !self.st.cfg.bar.auto_close_panels
+            || self.shown.menu.is_some()
+            || self.shown.picker.is_some()
+            || self.tray_menu.is_some()
+            || self.panel_typed
+            || self.st.wifi_ask.is_some()
+            || !matches!(self.grab, crate::input::Grab::None)
+            || self.taking.is_some()
+            || self.dropping
+    }
+    fn pointer_in_panel(&self) -> bool {
+        let Some(p) = &self.shown.panel else { return false };
+        let Some(s) = self.screen(p.monitor) else { return false };
+        let (sx, sy) = util::cursor();
+        let (px, py) = s.desktop_point(sx, sy);
+        if s.hit(&self.st, px, py).is_some() {
+            return true;
+        }
+        // Keep open while pointer travels between bar button and floating panel.
+        let pad = 16.0;
+        let from = p.from;
+        px >= from.x - pad && px <= from.right() + pad && py >= from.y - pad && py <= from.bottom() + pad
+    }
+    pub fn check_panel_hover(&mut self) {
+        if !self.panel().is_some_and(Self::auto_closable) {
+            self.panel_left_at = None;
+            self.cancel(Tick::PanelLeave);
+            return;
+        }
+        if self.panel_leave_paused() {
+            self.panel_left_at = None;
+            if !matches!(self.grab, crate::input::Grab::None) || self.taking.is_some() {
+                self.later(Tick::PanelLeave, 150);
+            } else {
+                self.cancel(Tick::PanelLeave);
+            }
+            return;
+        }
+        if self.pointer_in_panel() {
+            self.panel_leave_armed = true;
+            self.panel_left_at = None;
+            self.later(Tick::PanelLeave, 120);
+        } else if !self.panel_leave_armed {
+            self.panel_left_at = None;
+            self.later(Tick::PanelLeave, 120);
+        } else {
+            let since = *self.panel_left_at.get_or_insert_with(Instant::now);
+            let elapsed = since.elapsed();
+            if elapsed >= Duration::from_millis(320) {
+                self.close(true);
+            } else {
+                let rem = 320u64.saturating_sub(elapsed.as_millis() as u64).max(30);
+                self.later(Tick::PanelLeave, rem);
+            }
+        }
+    }
+
     /// Open a panel. `from`: what it belongs to; found out when not given.
     pub fn open(&mut self, what: What, monitor: Option<isize>, from: Option<Rect>) {
         if matches!(self.grab, crate::input::Grab::Start { .. }) {
@@ -2681,6 +2931,13 @@ impl App {
         self.clear_tray_menu();
         self.close_menu();
         self.cancel(Tick::Unhover);
+        self.cancel(Tick::PanelLeave);
+        self.panel_leave_armed = true;
+        self.panel_typed = false;
+        self.panel_left_at = None;
+        if self.st.cfg.bar.auto_close_panels && Self::auto_closable(&what) {
+            self.after(Tick::PanelLeave, 120);
+        }
         // A screen that has just lost its bar cannot show anything.
         let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
             Some(p) => p.monitor,
@@ -2875,6 +3132,10 @@ impl App {
         self.watch(None);
         self.show_focus(None);
         self.soft = false;
+        self.panel_leave_armed = false;
+        self.panel_typed = false;
+        self.panel_left_at = None;
+        self.cancel(Tick::PanelLeave);
         self.switch_cursor = None;
         self.dirty |= topic::VIEW;
         self.later(Tick::Trim, 5000);
@@ -3055,7 +3316,7 @@ impl App {
             }
         }
         if self.st.cfg.alerts.in_pill && !self.quiet() {
-            self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender });
+            self.st.toast = Some(Toast { note: n, until: Instant::now() + secs, to: To::Sender, tool_id: None, kind: None, swatch: None });
             self.st.told_on = self.teller();
             self.dirty |= topic::NOTES;
         }
@@ -3130,10 +3391,42 @@ impl App {
             tray: None,
             asks: false,
         };
-        self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender });
+        self.st.toast = Some(Toast { note: n, until: Instant::now() + Duration::from_secs(self.st.cfg.alerts.seconds as u64), to: To::Sender, tool_id: None, kind: None, swatch: None });
         self.st.told_on = self.teller();
         crate::uia::announce(self, &format!("{title} {body}"));
         self.dirty |= topic::NOTES;
+    }
+    /// Integrated tool status notification displayed inside the Smooth Pill.
+    pub fn tool_toast(&mut self, id: u64, title: &str, body: &str, kind: ultrass_protocol::NoticeKind, duration_ms: u32) {
+        let swatch = if kind == ultrass_protocol::NoticeKind::Color {
+            body.split_whitespace().next().and_then(Color::parse)
+        } else {
+            None
+        };
+        let dur = if duration_ms > 0 {
+            Duration::from_millis(duration_ms as u64)
+        } else {
+            Duration::from_secs(self.st.cfg.alerts.seconds as u64)
+        };
+        let n = notify::Note {
+            id: 0,
+            app: smooth_core::APP.into(),
+            aumid: String::new(),
+            title: title.into(),
+            body: body.into(),
+            at: util::now(),
+            face: None,
+            click: None,
+            source: None,
+            tray: None,
+            asks: false,
+        };
+        self.st.toast = Some(Toast { note: n, until: Instant::now() + dur, to: To::Dismiss, tool_id: Some(id), kind: Some(kind), swatch });
+        self.st.told_on = self.teller();
+        if kind != ultrass_protocol::NoticeKind::Countdown {
+            crate::uia::announce(self, &format!("{title} {body}"));
+        }
+        self.dirty |= topic::PILL | topic::NOTES;
     }
     /// Whether the tray icons are shown in a panel, which has the keyboard. On the bar they leave it where it is.
     fn tray_in_panel(&self) -> bool {
@@ -3616,6 +3909,11 @@ impl App {
         }
         if now.bar.zone(Island::Wallpaper).is_some() && was.bar.zone(Island::Wallpaper).is_none() {
             self.wallpaper();
+        }
+        if was.capture != now.capture || was.keyboard != now.keyboard || was.spotify != now.spotify || was.zoom != now.zoom {
+            self.take_keys();
+            self.sync_tools_services();
+            crate::tools::settings::sync_runtime_settings(&now, &util::data_dir());
         }
         self.dirty = topic::ALL;
     }

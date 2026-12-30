@@ -413,8 +413,22 @@ fn small_tile(ui: &mut Ui, r: Rect, t: Tile) {
             name = if dark { tr("Dark") } else { tr("Light") };
             (Some(dark), Act::Set(Rc::new(move |c| c.look.theme = if dark { Theme::Light } else { Theme::Dark })))
         }
-        Tile::Screenshot => (None, Act::Url("ms-screenclip:".into())),
-        Tile::ColourPicker => (None, Act::ColorPicker),
+        Tile::Screenshot => (
+            None,
+            if st.cfg.capture.enabled {
+                Act::Tool(ultrass_protocol::ToolAction::Snip)
+            } else {
+                Act::Url("ms-screenclip:".into())
+            },
+        ),
+        Tile::ColourPicker => (
+            None,
+            if st.cfg.capture.enabled {
+                Act::Tool(ultrass_protocol::ToolAction::ColorPicker)
+            } else {
+                Act::ColorPicker
+            },
+        ),
         Tile::NightLight => (st.night, st.night.map_or(page(t), |on| Act::Night(!on))),
         Tile::DarkMode => (Some(st.all_dark), Act::AllDark(!st.all_dark)),
         Tile::Airplane => (st.net.airplane, st.net.airplane.map_or(page(t), |on| Act::Airplane(!on))),

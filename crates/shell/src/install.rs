@@ -23,6 +23,7 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's switch for it.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
+const TASK_NAME: &str = "Smooth";
 
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
@@ -31,30 +32,190 @@ fn wrong(m: impl std::fmt::Display) -> Error {
     Error::new(E_FAIL, m.to_string())
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out += "&amp;",
+            '<' => out += "&lt;",
+            '>' => out += "&gt;",
+            '"' => out += "&quot;",
+            '\'' => out += "&apos;",
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn current_user_id() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    if domain.is_empty() || user.is_empty() {
+        user
+    } else {
+        format!("{domain}\\{user}")
+    }
+}
+
+fn build_task_xml(target: &Path, user_id: &str) -> String {
+    let exe_xml = xml_escape(&target.to_string_lossy());
+    let user_xml = xml_escape(user_id);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <UserId>{user_xml}</UserId>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>{user_xml}</UserId>\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>LeastPrivilege</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>false</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n\
+    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>false</Hidden>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+    <Priority>4</Priority>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{exe_xml}</Command>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n"
+    )
+}
+
+fn encode_utf16le_bom(s: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + s.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for u in s.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_schtasks_output(raw: &[u8]) -> String {
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        let units: Vec<u16> = raw[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else if raw.iter().skip(1).step_by(2).take(16).filter(|&&b| b == 0).count() >= 8 {
+        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
+fn query_task_xml() -> Option<String> {
+    let out = Command::new("schtasks.exe")
+        .args(["/Query", "/TN", TASK_NAME, "/XML"])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .ok()?;
+    out.status.success().then(|| decode_schtasks_output(&out.stdout))
+}
+
+fn task_command(xml: &str) -> Option<String> {
+    let start = xml.find("<Command>")? + "<Command>".len();
+    let end = xml[start..].find("</Command>")?;
+    Some(
+        xml[start..start + end]
+            .trim()
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'"),
+    )
+}
+
+fn task_enabled() -> bool {
+    query_task_xml().is_some_and(|xml| xml.contains("LogonTrigger") && !xml.contains("<Enabled>false</Enabled>") && task_command(&xml).is_some_and(|cmd| starts(&cmd)))
+}
+
+fn create_task(target: &Path) -> bool {
+    let user_id = current_user_id();
+    if user_id.is_empty() {
+        return false;
+    }
+    let xml = build_task_xml(target, &user_id);
+    let tmp = std::env::temp_dir().join(format!("smooth_task_{}.xml", std::process::id()));
+    if std::fs::write(&tmp, encode_utf16le_bom(&xml)).is_err() {
+        return false;
+    }
+    let ok = Command::new("schtasks.exe")
+        .args(["/Create", "/TN", TASK_NAME, "/XML"])
+        .arg(&tmp)
+        .arg("/F")
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let _ = std::fs::remove_file(&tmp);
+    ok && task_enabled()
+}
+
+fn delete_task() {
+    let _ = Command::new("schtasks.exe")
+        .args(["/Delete", "/TN", TASK_NAME, "/F"])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .output();
+}
+
 /// Whether what stands there still starts something.
 fn starts(entry: &str) -> bool {
     let there = |p: &str| Path::new(p).is_file();
     there(&smooth_core::removal::split(entry, there).0)
 }
-pub fn autostart() -> bool {
+fn run_autostart_enabled() -> bool {
     let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
     !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| starts(&e))
 }
+pub fn autostart() -> bool {
+    task_enabled() || run_autostart_enabled()
+}
 /// The copy that was to start with Windows is gone or lies elsewhere now: then it is this one. Another copy that is
-/// still there was chosen, and stays.
+/// still there was chosen, and stays. Never re-enables autostart if the user switched it off.
 pub fn mend_autostart() {
+    if let Some(xml) = query_task_xml() {
+        if xml.contains("LogonTrigger") && !xml.contains("<Enabled>false</Enabled>") && task_command(&xml).is_some_and(|cmd| !starts(&cmd)) {
+            let _ = create_task(&exe());
+        }
+        return;
+    }
     if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| !starts(&e)) {
         let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()));
     }
 }
-pub fn set_autostart(on: bool) -> Done {
+fn set_autostart_for(target: &Path, on: bool) -> Done {
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+        if create_task(target) {
+            util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
+            Ok(())
+        } else {
+            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", target.display()))
+        }
     } else {
+        delete_task();
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
         Ok(())
     }
+}
+pub fn set_autostart(on: bool) -> Done {
+    set_autostart_for(&exe(), on)
 }
 
 fn folder(var: &str, rest: &str) -> PathBuf {
@@ -92,6 +253,7 @@ pub fn install() -> Done {
     // Shortcuts are written by a COM object.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let (from, to) = (exe(), home().join("smooth.exe"));
+    let was_autostart = autostart();
     if from != to {
         stop(&to)?;
         std::fs::create_dir_all(home()).map_err(wrong)?;
@@ -114,9 +276,9 @@ pub fn install() -> Done {
         util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, k, v)?;
     }
     if from != to {
-        // From now on Windows starts the installed copy, not the downloaded one.
-        if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() {
-            util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{path}\""))?;
+        // From now on Windows starts the installed copy (zero-delay logon task when permitted).
+        if was_autostart {
+            set_autostart_for(&to, true)?;
         }
         let spawn = |flags: u32| Command::new(&to).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(flags).spawn();
         let base = CREATE_NEW_PROCESS_GROUP.0 | DETACHED_PROCESS.0;
@@ -134,6 +296,14 @@ pub fn refresh() {
     let size = to.metadata().map(|m| m.len() / 1024).unwrap_or(0) as u32;
     let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", env!("CARGO_PKG_VERSION"));
     let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
+    if let Some(xml) = query_task_xml() {
+        if xml.contains("LogonTrigger")
+            && !xml.contains("<Enabled>false</Enabled>")
+            && task_command(&xml).is_some_and(|cmd| Path::new(&cmd) != to)
+        {
+            let _ = create_task(&to);
+        }
+    }
 }
 
 /// Undo all of it. Settings and lists are deleted only when the user says so.
@@ -328,8 +498,31 @@ pub fn claude_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{copy, starts};
+    use super::{build_task_xml, copy, decode_schtasks_output, encode_utf16le_bom, starts, task_command};
     use std::path::Path;
+
+    #[test]
+    fn task_xml_sets_zero_delay_normal_priority_and_escapes_special_chars() {
+        let xml = build_task_xml(Path::new(r"C:\Users\A&B\<Smooth>\smooth.exe"), r#"PC\O'Neil & Co"#);
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(!xml.contains("<Delay>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<Priority>4</Priority>"));
+        assert!(xml.contains(r"C:\Users\A&amp;B\&lt;Smooth&gt;\smooth.exe"));
+        assert!(xml.contains(r"PC\O&apos;Neil &amp; Co"));
+        assert_eq!(task_command(&xml).as_deref(), Some(r"C:\Users\A&B\<Smooth>\smooth.exe"));
+    }
+
+    #[test]
+    fn utf16le_bom_roundtrip_decodes_cleanly() {
+        let src = "<Task><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Task>";
+        let encoded = encode_utf16le_bom(src);
+        assert_eq!(&encoded[..2], &[0xFF, 0xFE]);
+        assert_eq!(decode_schtasks_output(&encoded), src);
+    }
 
     #[test]
     fn notices_that_the_copy_to_start_is_gone() {

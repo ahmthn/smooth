@@ -126,6 +126,7 @@ pub fn pill_width(st: &State, sh: &Shared, ctx: Ctx) -> f32 {
 }
 pub fn pill_height(st: &State, monitor: isize) -> f32 {
     match st.pill(monitor) {
+        Pill::Toast if st.toast.as_ref().is_some_and(|t| t.tool_id.is_some()) => PILL_H,
         Pill::Toast => 62.0,
         _ => PILL_H,
     }
@@ -1020,6 +1021,16 @@ pub fn titles(st: &State, ctx: Ctx) -> (f32, f32) {
     }
 }
 
+/// Visible slice `(start, end)` of `total` tasks given visible capacity `cap` and scroll offset.
+pub fn apps_window(total: usize, cap: usize, raw_offset: usize) -> (usize, usize) {
+    if cap == 0 || total <= cap {
+        (0, total)
+    } else {
+        let start = raw_offset.min(total - cap);
+        (start, start + cap)
+    }
+}
+
 fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
     let (c, edge) = (f.c, edge(st));
     let icon = st.cfg.bar.icon_size;
@@ -1042,15 +1053,16 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             s.pic = Some(START.into());
         });
     }
-    let n = tasks.len().min(ctx.apps);
-    for (i, t) in tasks[..n].iter().enumerate() {
+    let (start, end) = apps_window(tasks.len(), ctx.apps, st.apps_scroll.get(&ctx.monitor).copied().unwrap_or(0));
+    for (idx, t) in tasks[start..end].iter().enumerate() {
+        let i = start + idx;
         let title = if t.windows.is_empty() { 0.0 } else { title };
         f.add(SLOT + title, |ui, all| {
             let r = rect(all.x, all.y, all.w - title, all.h);
             let AppButton { name, act, menu, key } = button(st, t);
             let on = t.windows.contains(&st.active);
             let recent = |t: &smooth_core::tasks::Task| t.windows.is_empty() && !t.pinned;
-            if recent(t) && (i == 0 || !recent(&tasks[i - 1])) {
+            if recent(t) && (idx == 0 || !recent(&tasks[i - 1])) {
                 let line = if edge.upright() { rect(all.cx() - 9.0, all.y - 0.5, 18.0, 1.0) } else { rect(all.x - 0.5, all.cy() - 9.0, 1.0, 18.0) };
                 ui.p.fill(line, 0.5, c.track);
             }
@@ -1115,9 +1127,9 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             }
         });
     }
-    if n < tasks.len() {
+    if start > 0 || end < tasks.len() {
         f.add(SLOT, |ui, r| {
-            let alert = tasks[n..].iter().any(|t| st.alert(t));
+            let alert = tasks[..start].iter().chain(&tasks[end..]).any(|t| st.alert(t));
             ui.p.icon(g::MORE, r, 16.0, if alert { c.warn } else { c.dim });
             ui.spot(cell(r, edge, 36.0, 32.0), tr("More apps"), 11.0, Act::Toggle(What::Widget(Island::Apps)));
         });
@@ -1387,9 +1399,11 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
             let body = n.body.replace('\n', " · ");
             let site = n.source.as_ref().map_or(0.0, |s| (f.sh.measure(s, 11.5, 400, None).0 + 10.0).min(165.0));
             let w = (f.sh.measure(&n.title, 13.5, 600, None).0 + site).max(f.sh.measure(&body, 12.5, 400, None).0).clamp(150.0, 330.0).ceil() + 2.0;
+            let compact = t.tool_id.is_some();
             f.add(w, |ui, r| {
-                ui.headline(if n.title.is_empty() { &n.app } else { &n.title }, n.source.as_deref(), rect(r.x, 11.0, r.w, 20.0), 13.5);
-                ui.text(if body.is_empty() { &n.app } else { &body }, rect(r.x, 31.0, r.w, 18.0), 12.5, 400, c.dim);
+                let (ty, by) = if compact { (6.0, 24.0) } else { (11.0, 31.0) };
+                ui.headline(if n.title.is_empty() { &n.app } else { &n.title }, n.source.as_deref(), rect(r.x, ty, r.w, 20.0), 13.5);
+                ui.text(if body.is_empty() { &n.app } else { &body }, rect(r.x, by, r.w, 18.0), 12.5, 400, c.dim);
             });
             f.gap(8.0);
             if let Some(p) = file {

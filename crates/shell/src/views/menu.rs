@@ -176,6 +176,7 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 v.extend([i(g::WIFI[4], tr("Quick settings"), Act::Open(What::Quick(Quick::Main))), None]);
             }
             v.extend([
+                i(g::PICTURE, tr("Screen tools"), Act::Open(What::Menu(Menu::Tools))),
                 i(g::SETTINGS, tr("Settings"), Act::Open(What::Settings(Page::General))),
                 i(g::ISLANDS, tr("What is on the bar"), Act::Open(What::Settings(Page::Islands))),
                 None,
@@ -185,6 +186,22 @@ fn items(st: &State, ctx: Ctx, m: &Menu) -> Vec<Option<Item>> {
                 i(g::CLOSE, tr("Quit"), Act::Quit),
             ]);
             v
+        }
+        Menu::Tools => {
+            use ultrass_protocol::ToolAction as TA;
+            vec![
+                i(g::PICTURE, tr("Capture region"), Act::Tool(TA::Snip)),
+                i(g::SCREEN, tr("Capture full screen"), Act::Tool(TA::Fullscreen)),
+                i(g::WINDOW, tr("Capture active window"), Act::Tool(TA::Window { hwnd: 0 })),
+                i(g::DOWN, tr("Scrolling capture"), Act::Tool(TA::Scroll)),
+                i(g::COPY, tr("Text capture (OCR)"), Act::Tool(TA::Ocr)),
+                i(g::BRUSH, tr("Colour picker"), Act::Tool(TA::ColorPicker)),
+                None,
+                i(g::EDIT, tr("Image editor"), Act::Tool(TA::Editor { file: None })),
+                i(g::APPS, tr("UltraSS Dashboard"), Act::Tool(TA::Dashboard)),
+                None,
+                i(g::SETTINGS, tr("Screen & tools"), Act::Open(What::Settings(Page::Tools))),
+            ]
         }
         Menu::Language => {
             let now = st.cfg.general.language.as_str();

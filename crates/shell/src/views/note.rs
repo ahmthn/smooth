@@ -23,6 +23,7 @@ pub fn whole(t: &Toast) -> (String, Act) {
         To::File(p) if smooth_core::downloads::starts_something(p) => Act::Reveal(p.clone()),
         To::File(p) => Act::Url(p.clone()),
         To::Update => Act::Open(What::Update),
+        To::Dismiss => Act::NoteDismiss(t.note.id),
     };
     (pair(t.note.whole_sender(), format!("{}. {}", t.note.title, t.note.body)), act)
 }
@@ -43,6 +44,23 @@ pub fn extra(sh: &Shared, t: &Toast) -> Option<(String, &'static str, Act, f32)>
 /// Who it is from, or the file or the colour it is about.
 pub fn face(ui: &mut Ui, t: &Toast, r: Rect) {
     let n = &t.note;
+    if let Some(swatch) = t.swatch {
+        ui.p.fill(r.center(28.0, 28.0), 8.0, swatch);
+        ui.p.stroke(r.center(28.0, 28.0), 8.0, 1.0, ui.c.line);
+        return;
+    }
+    if let Some(kind) = t.kind {
+        let (gl, col) = match kind {
+            ultrass_protocol::NoticeKind::Success => (g::CHECK, ui.c.good),
+            ultrass_protocol::NoticeKind::Warning => (g::INFO, ui.c.warn),
+            ultrass_protocol::NoticeKind::Error => (g::CLOSE, ui.c.bad),
+            ultrass_protocol::NoticeKind::Countdown => (g::TIMER, ui.c.accent),
+            ultrass_protocol::NoticeKind::Info | ultrass_protocol::NoticeKind::Color => (g::PICTURE, ui.c.accent),
+        };
+        ui.p.fill(r.center(28.0, 28.0), 8.0, col.alpha(0.18));
+        ui.p.icon(gl, r, 15.0, col);
+        return;
+    }
     if let To::File(p) = &t.to {
         return ui.picture(&IconRef::File(p.clone()), r.center(32.0, 32.0));
     }

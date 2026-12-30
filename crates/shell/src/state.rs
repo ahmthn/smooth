@@ -85,6 +85,7 @@ pub enum Menu {
     Uninstall(String),
     File(String),
     Bar,
+    Tools,
     /// The tools of Windows, as under Win+X.
     System,
     Power,
@@ -142,14 +143,15 @@ pub enum Page {
     Search,
     Alerts,
     Keys,
+    Tools,
     Ai,
     Feeds,
     Privacy,
     About,
 }
 impl Page {
-    pub const ALL: [Page; 14] =
-        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
+    pub const ALL: [Page; 15] =
+        [Page::General, Page::Look, Page::Bar, Page::Islands, Page::Apps, Page::Home, Page::Quick, Page::Search, Page::Alerts, Page::Keys, Page::Tools, Page::Ai, Page::Feeds, Page::Privacy, Page::About];
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -185,6 +187,9 @@ pub enum Field {
     Clips,
     /// The search in the settings.
     Find,
+    /// Custom keyboard remapping rule source and destination.
+    KeySrc,
+    KeyDst,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -397,6 +402,7 @@ pub enum Act {
     LookForUpdate,
     Update,
     ColorPicker,
+    Tool(ultrass_protocol::ToolAction),
     Quit,
     RestartExplorer,
 }
@@ -471,6 +477,9 @@ pub struct Toast {
     pub until: Instant,
     /// Where a click leads.
     pub to: To,
+    pub tool_id: Option<u64>,
+    pub kind: Option<ultrass_protocol::NoticeKind>,
+    pub swatch: Option<Color>,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum To {
@@ -487,6 +496,8 @@ pub enum To {
     Timer(bool),
     /// Something in the calendar, with the address if it is a video call.
     Event(Option<String>),
+    /// Clicking dismisses the local tool pill notification.
+    Dismiss,
 }
 
 /// What is known about new versions.
@@ -793,6 +804,8 @@ pub struct State {
     pub installed: bool,
     /// How far the settings were moved from the middle of the screen.
     pub settings_at: (f32, f32),
+    /// Per-monitor horizontal/vertical scroll offset for overflowing apps island.
+    pub apps_scroll: HashMap<isize, usize>,
 }
 
 /// A screen, as the settings list it.
@@ -972,6 +985,7 @@ impl State {
             autostart: false,
             installed: false,
             settings_at: (0.0, 0.0),
+            apps_scroll: Default::default(),
         }
     }
     /// Whether things move, or are where they belong at once.
@@ -1327,7 +1341,14 @@ impl State {
         let now = Instant::now();
         let toast = self.toast.as_ref().map(|t| t.until).filter(|t| *t > now && self.tells(monitor) && self.cfg.alerts.card == Corner::Off);
         let shot = self.shot.map(|s| s.until).filter(|t| *t > now);
-        if shot.is_some() && shot > toast {
+        let urgent_toast = toast.is_some()
+            && matches!(
+                self.toast.as_ref().and_then(|t| t.kind),
+                Some(ultrass_protocol::NoticeKind::Warning | ultrass_protocol::NoticeKind::Error)
+            );
+        if urgent_toast {
+            Pill::Toast
+        } else if shot.is_some() && shot > toast {
             // Of these two whichever came last.
             Pill::Shot
         } else if toast.is_some() {
@@ -1640,7 +1661,7 @@ pub mod tests {
         let note =
             |id| os::notify::Note { id, app: String::new(), aumid: String::new(), title: String::new(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
         st.notes.push(note(1));
-        st.toast = Some(Toast { note: note(2), until: Instant::now(), to: To::Sender });
+        st.toast = Some(Toast { note: note(2), until: Instant::now(), to: To::Sender, tool_id: None, kind: None, swatch: None });
         assert_eq!(st.note(1), Some(&note(1)));
         assert_eq!(st.note(2), Some(&note(2)));
         st.notes.clear();
@@ -1671,7 +1692,7 @@ pub mod tests {
     fn news_is_in_the_pill_or_on_a_card() {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let note = os::notify::Note { id: 1, app: "a".into(), aumid: String::new(), title: "b".into(), body: String::new(), at: 0, face: None, click: None, source: None, tray: None, asks: false };
-        st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(60), to: To::Sender });
+        st.toast = Some(Toast { note, until: Instant::now() + Duration::from_secs(60), to: To::Sender, tool_id: None, kind: None, swatch: None });
         assert!(st.pill(1) == Pill::Toast && st.card(1).is_none());
         st.cfg.alerts.card = Corner::TopRight;
         assert!(st.pill(1) == Pill::Idle && st.card(1) == Some(Corner::TopRight));

@@ -18,6 +18,7 @@ mod start;
 mod state;
 mod surface;
 mod take;
+mod tools;
 mod ui;
 mod uia;
 mod update;
@@ -30,12 +31,15 @@ use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
 
 const HELP: &str = "smooth [option]
-  (nothing)     start, or open the settings of the running copy
-  --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
-  --quit        end the running copy
-  --restore     bring the Windows taskbar back
-  --install     copy to your programs, with a shortcut
-  --uninstall   remove that copy
+  (nothing)                     start, or open the settings of the running copy
+  --try                         start beside the Windows taskbar: nothing is hidden, no keys are taken
+  --tool <cmd>                  run an integrated screen tool (snip, fullscreen, window, scroll, ocr, color, editor, dashboard)
+  --migrate-ultrass <mode>      hand off standalone UltraSS autostart (--dry-run or --apply)
+  --rollback-ultrass            restore backed-up standalone UltraSS autostart entry
+  --quit                        end the running copy
+  --restore                     bring the Windows taskbar back
+  --install                     copy to your programs, with a shortcut
+  --uninstall                   remove that copy
   --version";
 
 /// How long to wait for Explorer where there is nothing else to do.
@@ -45,7 +49,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
-    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version") {
+    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--tool" | "--migrate-ultrass" | "--rollback-ultrass") {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -58,6 +62,9 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     smooth_core::i18n::set_language(util::system_look().language);
     match first {
+        "--tool" => std::process::exit(tools::run_cli(&args[1..])),
+        "--migrate-ultrass" => std::process::exit(tools::migration::run_migrate(&args[1..])),
+        "--rollback-ultrass" => std::process::exit(tools::migration::run_rollback()),
         "" | "--try" => run(first == "--try"),
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
@@ -88,6 +95,7 @@ fn main() {
 }
 
 fn run(trial: bool) {
+    ultrass_storage::set_data_root(util::data_dir());
     let since = Instant::now();
     while !guard::alone() {
         // One that is about to end no longer answers. Then this one takes its place.

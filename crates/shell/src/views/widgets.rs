@@ -177,14 +177,16 @@ pub fn draw(ui: &mut Ui, w: &What) {
     }
 }
 
-/// The apps there was no room for on the bar.
+/// The apps there was no room for on the bar (both before and after the scrolled slice).
 fn more_apps(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let tasks = st.tasks_on(ui.ctx.monitor);
+    let (start, end) = apps_window(tasks.len(), ui.ctx.apps, st.apps_scroll.get(&ui.ctx.monitor).copied().unwrap_or(0));
+    let hidden: Vec<_> = tasks[..start].iter().chain(&tasks[end..]).collect();
     let mut a = ui.p.area();
-    for row in tasks[ui.ctx.apps.min(tasks.len())..].chunks(5) {
+    for row in hidden.chunks(5) {
         let mut line = a.cut_top(86.0);
-        for t in row {
+        for &t in row {
             let r = line.cut_left(84.0).inset(2.0, 2.0);
             let AppButton { name, act, menu, .. } = button(st, t);
             ui.spot(r, &name, 14.0, act).alt = menu;

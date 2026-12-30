@@ -139,6 +139,14 @@ pub enum Msg {
     Loaded(Option<Box<Config>>),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    /// Integrated UltraSS tool IPC messages.
+    ToolPrepare { id: u64, pid: u32, reply: std::sync::mpsc::SyncSender<ultrass_protocol::CaptureMessage> },
+    ToolRenew { id: u64, pid: u32, reply: std::sync::mpsc::SyncSender<ultrass_protocol::CaptureMessage> },
+    ToolFinished { id: u64, pid: u32 },
+    ToolDisconnected { id: u64, pid: u32 },
+    ToolSettingsChanged,
+    ToolNotify { id: u64, title: String, detail: String, kind: ultrass_protocol::NoticeKind, duration_ms: u32 },
+    ToolClearToast { id: u64 },
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -198,6 +206,8 @@ pub struct Copied {
     pub picture: Option<Picture>,
     /// A small version of a screenshot, to show at once.
     pub small: Option<Pixels>,
+    /// Capture ID attached via `Smooth.Capture.v1` clipboard format.
+    pub shot_id: Option<u64>,
 }
 
 /// Reads what was copied, when told that something was. Programs may take their time to hand it over,
@@ -218,13 +228,13 @@ pub fn clips(link: &Link) -> Sender<()> {
             }
             // Asked first: the program may be gone once its picture has been read.
             let from = os::clipboard::owner_program().unwrap_or_default();
-            let shot = || is_shot(&from, os::keys::since_snip());
-            let plain = |kind| Some(Copied { kind, picture: None, small: None });
-            let c = os::clipboard::read_changed(reader, &mut sequence).and_then(|c| match c {
+            let shot = |shot_id: Option<u64>| shot_id.is_some() || is_shot(&from, os::keys::since_snip());
+            let plain = |kind| Some(Copied { kind, picture: None, small: None, shot_id: None });
+            let c = os::clipboard::read_changed_meta(reader, &mut sequence).and_then(|r| match r.clip {
                 os::clipboard::Clip::Text(t) => plain(StashKind::Text(t)),
                 os::clipboard::Clip::Files(f) => plain(StashKind::Files(f)),
-                os::clipboard::Clip::Image(p) => keep_picture(&p, None, shot()),
-                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), shot()),
+                os::clipboard::Clip::Image(p) => keep_picture(&p, None, shot(r.shot_id), r.shot_id),
+                os::clipboard::Clip::Png(b) => keep_picture(&os::image::decode(&b, 0).ok()?, Some(&b), shot(r.shot_id), r.shot_id),
             });
             if let Some(c) = c {
                 link.send(Msg::Copied(c));
@@ -240,16 +250,15 @@ pub fn bring(link: &Link, pictures: Vec<Vec<u8>>, text: Option<String>) {
         let one = |b: &Vec<u8>| {
             let png = b.starts_with(b"\x89PNG").then_some(&b[..]);
             // Never a screenshot, whatever was pressed a moment ago.
-            keep_picture(&os::image::decode(b, 0).ok()?, png, false)
+            keep_picture(&os::image::decode(b, 0).ok()?, png, false, None)
         };
         link.send(Msg::Brought(pictures.iter().filter_map(one).collect(), text));
     });
 }
 /// The longer side of a picture that is looked at closely.
 pub const BIG: u32 = 720;
-/// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
-/// folder of its own.
-fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
+/// Save a picture in the stash folder and return its path and metadata.
+pub fn store_stash_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<(String, Picture)> {
     let dir = data_dir().join("stash");
     // The same picture gets the same name, so copying it twice keeps it once.
     let sum = p.bgra.as_chunks::<8>().0.iter().fold(p.w as u64 * 31 + p.h as u64, |h, c| (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95));
@@ -271,11 +280,19 @@ fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool) -> Option<Copied> {
             n
         }
     };
+    Some((path.to_string_lossy().into_owned(), Picture { w: p.w, h: p.h, bytes: bytes as u64, shot }))
+}
+
+/// Save a picture that was copied. It gets a name that says something wherever it is dragged to, in a
+/// folder of its own.
+fn keep_picture(p: &Pixels, png: Option<&[u8]>, shot: bool, shot_id: Option<u64>) -> Option<Copied> {
+    let (path, picture) = store_stash_picture(p, png, shot)?;
     let k = (BIG as f32 / p.w.max(p.h) as f32).min(1.0);
     Some(Copied {
-        picture: Some(Picture { w: p.w, h: p.h, bytes: bytes as u64, shot }),
+        picture: Some(picture),
         small: shot.then(|| p.shrink((p.w as f32 * k) as u32, (p.h as f32 * k) as u32)),
-        kind: StashKind::Image(path.to_string_lossy().into_owned()),
+        kind: StashKind::Image(path),
+        shot_id,
     })
 }
 
@@ -595,6 +612,11 @@ pub fn limits(link: &Link, cfg: &Ai, by: Audience) {
                 ask::forget(who);
             }
         }
+        if cfg.antigravity {
+            new |= ask::ask_antigravity(by, false);
+        } else {
+            ask::forget_antigravity();
+        }
         if new {
             link.send(Msg::MoreLimits);
         }
@@ -643,6 +665,14 @@ fn read_limits(cfg: &Ai) -> Option<(Vec<Plan>, Found)> {
     };
     all.extend(t3);
     all.extend(orca.into_iter().flatten());
+    if cfg.antigravity {
+        let (agy, _) = ask::known_antigravity();
+        // Avoid duplicating Antigravity plans already reported by Orca.
+        let has_orca_agy = all.iter().any(|p| p.maker.eq_ignore_ascii_case("Antigravity"));
+        if !has_orca_agy {
+            all.extend(agy);
+        }
+    }
     for s in &cfg.sources {
         let own = match s.starts_with("https://") {
             true => usage::own(&fetched(s), s, os::util::now()),

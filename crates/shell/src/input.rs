@@ -35,6 +35,8 @@ pub enum Grab {
         label: String,
         /// The window it is about. Two can have the same title.
         window: Option<isize>,
+        /// Media transport command identity, stable across track title/label updates.
+        media_cmd: Option<smooth_platform::media::Cmd>,
         button: Button,
         /// Whether Shift was held.
         shift: bool,
@@ -757,7 +759,11 @@ impl App {
                     Act::StartTile(tile) => Some(tile.clone()),
                     _ => None,
                 };
-                Grab::Press { win: h, slot, place, label: spot.label.clone(), window: window_of(&spot.act), button, shift: win::held(VK_SHIFT), x, y, drag, pin, take: spot.take }
+                let media_cmd = match &spot.act {
+                    Act::Media(c) => Some(*c),
+                    _ => None,
+                };
+                Grab::Press { win: h, slot, place, label: spot.label.clone(), window: window_of(&spot.act), media_cmd, button, shift: win::held(VK_SHIFT), x, y, drag, pin, take: spot.take }
             }
         };
     }
@@ -796,13 +802,18 @@ impl App {
         let grab = std::mem::replace(&mut self.grab, Grab::None);
         win::capture(None);
         match grab {
-            Grab::Press { win, slot, place, label, window, button: b, shift, pin, .. } if win == h && b == button => {
+            Grab::Press { win, slot, place, label, window, media_cmd, button: b, shift, pin, .. } if win == h && b == button => {
                 self.squeeze(n, slot, false);
                 self.feel(n, slot, place, None);
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                if hit != Some((slot, Some(place))) || spot.label != label || window_of(&spot.act) != window {
+                // Media transport buttons match by command identity so song/state changes never swallow clicks.
+                let same_button = match media_cmd {
+                    Some(cmd) => matches!(spot.act, Act::Media(now) if now == cmd),
+                    None => spot.label == label,
+                };
+                if hit != Some((slot, Some(place))) || !same_button || window_of(&spot.act) != window {
                     return;
                 }
                 if pin.is_some() && !matches!(&spot.act, Act::StartTile(t) if Some(t) == pin.as_ref()) {
@@ -1141,6 +1152,26 @@ impl App {
             let steps = self.steps.turn(turn.delta, turn.fine, Instant::now());
             return self.next_desk(-steps as isize);
         }
+        if island == Some(Island::Apps) {
+            let monitor = self.screens[n].m.id;
+            let cap = self.screens[n].ctx.apps;
+            let total = self.st.tasks_on(monitor).len();
+            if cap > 0 && total > cap {
+                self.apps_wheel += turn.delta;
+                let steps = self.apps_wheel / 60;
+                if steps != 0 {
+                    self.apps_wheel -= steps * 60;
+                    let max_off = total - cap;
+                    let cur = self.st.apps_scroll.get(&monitor).copied().unwrap_or(0).min(max_off) as isize;
+                    let next = (cur - steps as isize).clamp(0, max_off as isize) as usize;
+                    if next != cur as usize {
+                        self.st.apps_scroll.insert(monitor, next);
+                        self.dirty |= topic::APPS;
+                    }
+                }
+                return;
+            }
+        }
         if matches!(island, Some(Island::Pill | Island::Status)) {
             // Fine wheels send many small steps.
             self.turned += turn.delta;
@@ -1290,6 +1321,7 @@ impl App {
         self.cancel_ime();
         self.commit_field();
         self.st.field = f;
+        keys::set_remap_paused(matches!(f, Some(Field::KeySrc | Field::KeyDst)));
         if let Some(f) = f {
             self.st.drafts.entry(f).or_default();
         } else if let Some(h) = self.keyboard.take() {
@@ -1860,6 +1892,20 @@ impl App {
                 self.end_switch(to.is_none());
                 if let Some(h) = to {
                     wins::activate(h);
+                }
+            }
+            Key::Tool(hk) => {
+                if self.st.cfg.capture.enabled {
+                    let action = match hk {
+                        keys::ToolHotkey::Region => ultrass_protocol::ToolAction::Snip,
+                        keys::ToolHotkey::Fullscreen => ultrass_protocol::ToolAction::Fullscreen,
+                        keys::ToolHotkey::ActiveWindow(hwnd) => ultrass_protocol::ToolAction::Window { hwnd },
+                        keys::ToolHotkey::ColorPicker => ultrass_protocol::ToolAction::ColorPicker,
+                        keys::ToolHotkey::Scroll => ultrass_protocol::ToolAction::Scroll,
+                        keys::ToolHotkey::Ocr => ultrass_protocol::ToolAction::Ocr,
+                    };
+                    self.close(false);
+                    crate::tools::launch::spawn(action);
                 }
             }
         }

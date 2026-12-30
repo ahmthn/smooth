@@ -33,6 +33,7 @@ fn page(p: Page) -> (char, &'static str) {
         Page::Search => (g::SEARCH, tr("Start and search")),
         Page::Alerts => (g::BELL, tr("Notifications")),
         Page::Keys => (g::KEYBOARD, tr("Shortcuts")),
+        Page::Tools => (g::PICTURE, tr("Screen & tools")),
         Page::Ai => (g::BOLT, tr("AI limits")),
         Page::Feeds => (g::GLOBE, tr("Weather and accounts")),
         Page::Privacy => (g::SHIELD, tr("Privacy")),
@@ -205,6 +206,15 @@ impl List<'_, '_, '_> {
             self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, act);
         }
     }
+    fn switch_with_button(&mut self, title: &str, sub: &str, on: bool, toggle_act: Act, label: &str, btn_act: Act) {
+        let bw = self.ui.p.measure(label, 13.0, 600) + 32.0;
+        let ctl = bw + 12.0 + 44.0;
+        if let Some(r) = self.card(title, sub, ctl) {
+            self.ui.toggle(r, ROW_PAD, ROW_RADIUS, on, title, toggle_act);
+            let btn = rect(r.right() - ROW_PAD - 44.0 - 12.0 - bw, r.cy() - 16.0, bw, 32.0);
+            self.ui.button(btn, None, label, Kind::Normal, btn_act).detail = title.into();
+        }
+    }
     fn pick(&mut self, title: &str, sub: &str, items: &[Pick]) {
         self.choose(title, sub, &items.iter().map(|(l, on, f)| (l.to_string(), *on, Act::Set(f.clone()))).collect::<Vec<_>>());
     }
@@ -369,6 +379,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.screens",
             "bar.apps_on",
             "bar.floating_panels",
+            "bar.auto_close_panels",
             "bar.hide",
             "bar.edge_glow",
             "bar.line",
@@ -480,7 +491,30 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "alerts.downloads",
         ],
         Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
-        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
+        Page::Tools => &[
+            "capture.enabled",
+            "capture.clipboard",
+            "capture.autosave",
+            "capture.hide_dashboard",
+            "capture.delay_secs",
+            "capture.sound",
+            "capture.magnifier",
+            "capture.ocr_mode",
+            "capture.scale",
+            "capture.format",
+            "capture.hk_region_enabled",
+            "capture.hk_full_enabled",
+            "capture.hk_window_enabled",
+            "capture.hk_color_enabled",
+            "capture.hk_scroll_enabled",
+            "capture.hk_ocr_enabled",
+            "spotify.enabled",
+            "spotify.restore_volume",
+            "zoom.enabled",
+            "zoom.follow_cursor",
+            "keyboard.enabled",
+        ],
+        Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.antigravity", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
         Page::About => &["general.updates"],
@@ -516,6 +550,7 @@ fn page_rows(l: &mut List, p: Page) {
         Page::Search => search(l),
         Page::Alerts => alerts(l),
         Page::Keys => keys(l),
+        Page::Tools => tools(l),
         Page::Ai => ai(l),
         Page::Feeds => feeds(l),
         Page::Privacy => privacy(l),
@@ -705,6 +740,12 @@ fn bar(l: &mut List) {
     if !cfg.bar.edge.upright() {
         l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
     }
+    l.toggle(
+        tr("Close panels when pointer leaves"),
+        tr("Keeps open while hovered, closes shortly after leaving"),
+        cfg.bar.auto_close_panels,
+        |c| c.bar.auto_close_panels ^= true,
+    );
     l.pick(tr("Mouse wheel over the bar"), "", picks!(cfg.bar.scrolling, bar.scrolling; tr("Volume") => Scrolling::Volume, tr("Switch desktops") => Scrolling::Desktops));
 }
 
@@ -1247,6 +1288,7 @@ fn ai(l: &mut List) {
         c.ai.ask_codex = !(c.ai.codex && c.ai.ask_codex);
         c.ai.codex |= c.ai.ask_codex;
     });
+    l.toggle("Antigravity", tr("Reads your quota from Antigravity CLI"), cfg.ai.antigravity, |c| c.ai.antigravity ^= true);
     for (i, s) in cfg.ai.sources.iter().enumerate() {
         let name = if s.starts_with("https://") { short_url(s) } else { smooth_platform::util::file_stem(s) };
         let sub = match st.found.own.get(i) {
@@ -1293,6 +1335,110 @@ fn ai(l: &mut List) {
     l.switch(tr("Show this island"), sub, on, Act::Set(Rc::new(move |c| c.bar.put(Island::Ai, (!on).then_some(Zone::Middle)))));
     l.section(tr("Notifications"));
     l.toggle(tr("Tell me about my limits"), tr("When one is nearly used up, and when it is back"), cfg.ai.warn, |c| c.ai.warn ^= true);
+}
+
+fn tools(l: &mut List) {
+    let cfg = &l.ui.st.cfg;
+    l.section(tr("Screen capture"));
+    l.toggle(tr("Enable screen tools"), tr("Capture region, full screen, scrolling, OCR and color picker"), cfg.capture.enabled, |c| c.capture.enabled ^= true);
+    l.toggle(tr("Copy captures to clipboard"), tr("Automatically offers screenshots in the pill"), cfg.capture.clipboard, |c| c.capture.clipboard ^= true);
+    l.toggle(tr("Autosave captures"), "", cfg.capture.autosave, |c| c.capture.autosave ^= true);
+    l.toggle(tr("Shutter sound"), "", cfg.capture.sound, |c| c.capture.sound ^= true);
+    l.toggle(tr("Region magnifier (M)"), "", cfg.capture.magnifier, |c| c.capture.magnifier ^= true);
+    let ocr_inter = cfg.capture.ocr_mode != "direct";
+    l.pick(
+        tr("OCR mode"),
+        "",
+        &[
+            (tr("Select text"), ocr_inter, Rc::new(|c| c.capture.ocr_mode = "interactive".into())),
+            (tr("Direct copy"), !ocr_inter, Rc::new(|c| c.capture.ocr_mode = "direct".into())),
+        ],
+    );
+    let sc = cfg.capture.scale.as_str();
+    l.pick(
+        tr("Sharpness"),
+        "",
+        &[
+            ("1x", sc.starts_with("1x"), Rc::new(|c| c.capture.scale = "1x (Orijinal - En Hızlı)".into())),
+            ("2x", sc.starts_with("2x"), Rc::new(|c| c.capture.scale = "2x (Ultra Net - Önerilen)".into())),
+            ("4x", sc.starts_with("4x"), Rc::new(|c| c.capture.scale = "4x (Süper Keskin - Yavaş)".into())),
+        ],
+    );
+    let fmt = cfg.capture.format.as_str();
+    l.pick(
+        tr("Format"),
+        "",
+        &[
+            ("PNG", fmt.starts_with("PNG"), Rc::new(|c| c.capture.format = "PNG (Kayıpsız - Önerilen)".into())),
+            ("BMP", fmt.starts_with("BMP"), Rc::new(|c| c.capture.format = "BMP (Ham Piksel - Sıkıştırmasız)".into())),
+            ("TIFF", fmt.starts_with("TIFF"), Rc::new(|c| c.capture.format = "TIFF (Kayıpsız - Profesyonel)".into())),
+        ],
+    );
+    l.button(
+        tr("UltraSS Dashboard"),
+        tr("History, annotation editor and pinned previews"),
+        tr("Open"),
+        Act::Tool(ultrass_protocol::ToolAction::Dashboard),
+    );
+
+    l.section(tr("Capture hotkeys"));
+    l.toggle(&format!("{} ({})", tr("Capture region"), cfg.capture.hk_region), "", cfg.capture.hk_region_enabled, |c| c.capture.hk_region_enabled ^= true);
+    l.toggle(&format!("{} ({})", tr("Capture full screen"), cfg.capture.hk_full), "", cfg.capture.hk_full_enabled, |c| c.capture.hk_full_enabled ^= true);
+    l.toggle(&format!("{} ({})", tr("Capture active window"), cfg.capture.hk_window), "", cfg.capture.hk_window_enabled, |c| c.capture.hk_window_enabled ^= true);
+    l.toggle(&format!("{} ({})", tr("Scrolling capture"), cfg.capture.hk_scroll), "", cfg.capture.hk_scroll_enabled, |c| c.capture.hk_scroll_enabled ^= true);
+    l.toggle(&format!("{} ({})", tr("Text capture (OCR)"), cfg.capture.hk_ocr), "", cfg.capture.hk_ocr_enabled, |c| c.capture.hk_ocr_enabled ^= true);
+    l.toggle(&format!("{} ({})", tr("Colour picker"), cfg.capture.hk_color), "", cfg.capture.hk_color_enabled, |c| c.capture.hk_color_enabled ^= true);
+    let conflicts = smooth_platform::keys::hotkey_conflicts();
+    if !conflicts.is_empty() {
+        l.note(&format!("{}: {}", tr("Hotkey conflicts"), conflicts.join(", ")));
+    }
+
+    l.section(tr("Spotify controls"));
+    l.toggle(
+        tr("Control Spotify with knob & hotkeys"),
+        tr("Ctrl+Volume wheel, Ctrl+Alt+Arrows/Space, Alt+Num 4/5/6"),
+        cfg.spotify.enabled,
+        |c| c.spotify.enabled ^= true,
+    );
+    l.toggle(tr("Restore system volume"), tr("Undo accidental volume step when controlling Spotify"), cfg.spotify.restore_volume, |c| c.spotify.restore_volume ^= true);
+
+    l.section(tr("Screen zoom"));
+    l.toggle(tr("Shift + wheel zoom"), tr("Hardware-accelerated desktop zoom"), cfg.zoom.enabled, |c| c.zoom.enabled ^= true);
+    l.toggle(tr("Follow cursor"), "", cfg.zoom.follow_cursor, |c| c.zoom.follow_cursor ^= true);
+
+    l.section(tr("Keyboard remapping"));
+    l.toggle(tr("Enable key remapping"), "", cfg.keyboard.enabled, |c| c.keyboard.enabled ^= true);
+    for (i, rule) in cfg.keyboard.mappings.iter().enumerate() {
+        let title = format!("{} → {}", rule.src, rule.dst);
+        l.switch_with_button(
+            &title,
+            tr("Click to toggle"),
+            rule.enabled,
+            Act::Set(Rc::new(move |c| {
+                if let Some(m) = c.keyboard.mappings.get_mut(i) {
+                    m.enabled ^= true;
+                }
+            })),
+            tr("Remove"),
+            Act::Set(Rc::new(move |c| {
+                if i < c.keyboard.mappings.len() {
+                    c.keyboard.mappings.remove(i);
+                }
+            })),
+        );
+    }
+    l.button(
+        tr("Add preset: Numpad * → Delete"),
+        "",
+        tr("Add"),
+        Act::Set(Rc::new(|c| {
+            if !c.keyboard.mappings.iter().any(|m| m.src == "<multiply>" && m.dst == "<delete>") {
+                c.keyboard.mappings.push(smooth_core::tools_config::KeyMapRule { src: "<multiply>".into(), dst: "<delete>".into(), enabled: true });
+            }
+        })),
+    );
+    l.field(tr("Source key"), tr("Remapping pauses while typing here"), Field::KeySrc, "<multiply>");
+    l.field(tr("Target key"), tr("Press Enter to add the rule"), Field::KeyDst, "<delete>");
 }
 
 fn feeds(l: &mut List) {
@@ -1459,6 +1605,14 @@ mod tests {
             "feeds.calendars",
             "ai.sources",
             "ai.accounts",
+            "capture.folder",
+            "capture.hk_region",
+            "capture.hk_full",
+            "capture.hk_window",
+            "capture.hk_color",
+            "capture.hk_scroll",
+            "capture.hk_ocr",
+            "keyboard.mappings",
         ];
         let on_pages = reset(Page::About).1;
         let mut all: Vec<&str> = on_pages.iter().chain(&stays).copied().collect();
