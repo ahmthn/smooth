@@ -3,6 +3,17 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.2
+
+### New & Integrated
+
+- Rebased onto upstream Smooth **v0.7.1** (all 653 commits from v0.7.0 & v0.7.1: upright bar, left/middle/right zones, single-strip glass backing, 40 languages incl. Turkish & RTL, Bluetooth batteries, GPU island, lyrics, downloads, Caps/Num Lock hints, Start folders & Win+X, badges/progress, file drop, virtual desktops, touch, Alt+Tab upgrades, built-in OCR & QR, encrypted clipboard, calendar panel, stopwatch, hourly weather, settings search & import/export, native Hotspot, native banner suppression, native Codex RPC).
+- Preserved and optimized all custom fork capabilities:
+  - Integrated single-EXE UltraSS screen tools (region/fullscreen/window/scroll capture, OCR, color picker, annotation editor, Dashboard, smooth Pill toasts, clipboard capture handoff, DPAPI-safe temporary editing).
+  - Unified keyboard hook with Spotify knob/hotkey controls (450 ms Everest tolerance, clean COM shutdown, zero-spin audio retry), key remapping, and global capture hotkeys.
+  - Native Antigravity CLI (`agy usage --json`) multi-plan quota integration with per-group Orca deduplication.
+  - Overflowing Apps island vertical & horizontal wheel scrolling, stable media hover command/session release guard, auto-close panels, and zero-delay Task Scheduler (`Priority=4`) autostart with ownership check and screenshot preservation on uninstall.
+
 ## 0.7.1
 
 ### Fixed

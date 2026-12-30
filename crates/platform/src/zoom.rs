@@ -82,12 +82,14 @@ impl Shared {
 
     fn animate(&self) {
         let mut s = self.state.lock().unwrap();
+        let mut last_applied: Option<(f32, i32, i32)> = None;
         loop {
             if s.reset_pending || s.shutdown {
                 drop(s);
                 unsafe {
                     let _ = MagSetFullscreenTransform(1.0, 0, 0);
                 }
+                last_applied = Some((1.0, 0, 0));
                 s = self.state.lock().unwrap();
                 s.reset_pending = false;
                 self.wake.notify_all();
@@ -102,28 +104,42 @@ impl Shared {
             }
 
             let diff = s.target_zoom - s.current_zoom;
-            s.current_zoom = if diff.abs() < 0.004 { s.target_zoom } else { s.current_zoom + diff * 0.28 };
+            let zoom_moving = diff.abs() >= 0.004;
+            s.current_zoom = if !zoom_moving { s.target_zoom } else { s.current_zoom + diff * 0.28 };
             let zoom = s.current_zoom;
             let follow = s.follow_cursor;
             let (mut x, mut y) = s.anchor;
             // Never hold the hook's mutex across a Windows call.
             drop(s);
+            let mut cursor_moving = false;
             unsafe {
                 let mut pt = POINT::default();
                 if follow && zoom > 1.0 && GetCursorPos(&mut pt).is_ok() {
-                    x += (pt.x as f32 - x) * 0.22;
-                    y += (pt.y as f32 - y) * 0.22;
+                    let (dx, dy) = (pt.x as f32 - x, pt.y as f32 - y);
+                    if dx.abs() >= 0.5 || dy.abs() >= 0.5 {
+                        cursor_moving = true;
+                        x += dx * 0.22;
+                        y += dy * 0.22;
+                    } else {
+                        x = pt.x as f32;
+                        y = pt.y as f32;
+                    }
                 }
                 let (ox, oy) =
                     compute_transform(x, y, zoom, GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-                let _ = MagSetFullscreenTransform(zoom, ox, oy);
+                let next = (zoom, ox, oy);
+                if last_applied != Some(next) {
+                    let _ = MagSetFullscreenTransform(zoom, ox, oy);
+                    last_applied = Some(next);
+                }
             }
             s = self.state.lock().unwrap();
             if !s.reset_pending && !s.shutdown {
                 if zoom > 1.0 {
                     s.anchor = (x, y);
                 }
-                s = self.wake.wait_timeout(s, Duration::from_millis(8)).unwrap().0;
+                let sleep_ms = if zoom_moving || cursor_moving { 8 } else { 25 };
+                s = self.wake.wait_timeout(s, Duration::from_millis(sleep_ms)).unwrap().0;
             }
         }
     }

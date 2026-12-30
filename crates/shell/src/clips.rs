@@ -153,19 +153,20 @@ impl App {
         if !db_path.is_file() {
             return;
         }
-        let Ok(pins) = smooth_platform::pin_import::load_legacy_pins_checked(&db_path) else {
+        let Ok(loaded) = smooth_platform::pin_import::load_legacy_pins_checked(&db_path) else {
             return;
         };
-        let before = self.st.stash.items.clone();
         let mut imported = 0usize;
-        let mut had_error = false;
-        for pin in pins {
+        let mut changed = false;
+        let mut had_error = loaded.failed > 0;
+        for pin in loaded.pins {
             let at = if pin.at > 0 { pin.at } else { util::now() };
             match pin.kind {
                 smooth_platform::pin_import::LegacyPinKind::Text(t) => {
                     if self.st.stash.import_pinned(StashKind::Text(t), at, None) {
                         imported += 1;
                     }
+                    changed = true;
                 }
                 smooth_platform::pin_import::LegacyPinKind::Png(bytes) => {
                     if let Ok(px) = smooth_platform::image::decode(&bytes, 0) {
@@ -173,6 +174,7 @@ impl App {
                             if self.st.stash.import_pinned(StashKind::Image(path), at, Some(pic)) {
                                 imported += 1;
                             }
+                            changed = true;
                         } else {
                             had_error = true;
                         }
@@ -185,13 +187,14 @@ impl App {
                         if self.st.stash.import_pinned(StashKind::Image(path), at, Some(pic)) {
                             imported += 1;
                         }
+                        changed = true;
                     } else {
                         had_error = true;
                     }
                 }
             }
         }
-        if self.st.stash.items != before {
+        if changed {
             let raw = match serde_json::to_vec_pretty(&self.st.stash) {
                 Ok(b) => b,
                 Err(_) => return,
@@ -539,8 +542,20 @@ impl App {
         self.drop_shot();
         if self.st.cfg.capture.enabled {
             util::thread("edit", move || {
-                vault::lend(&path);
-                crate::tools::launch::spawn(ultrass_protocol::ToolAction::Editor { file: Some(std::path::PathBuf::from(path)) });
+                // Keep the DPAPI-sealed stash file encrypted on disk: hand the integrated editor
+                // a decrypted temporary copy instead of permanently unsealing the stash file in place.
+                let target = match vault::read(&path) {
+                    Ok(bytes) => {
+                        let tmp = std::env::temp_dir().join(format!("smooth-edit-{}-{}.png", std::process::id(), util::now()));
+                        if std::fs::write(&tmp, bytes).is_ok() {
+                            tmp
+                        } else {
+                            std::path::PathBuf::from(path)
+                        }
+                    }
+                    Err(_) => std::path::PathBuf::from(path),
+                };
+                crate::tools::launch::spawn(ultrass_protocol::ToolAction::Editor { file: Some(target) });
             });
             return;
         }

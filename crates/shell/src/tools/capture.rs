@@ -50,7 +50,7 @@ pub fn renew(slot: &mut Option<CaptureLease>, pid: u32, id: u64, now: Instant) -
 }
 
 fn matches_lease(lease: &CaptureLease, pid: u32, id: u64) -> bool {
-    lease.id == id && (pid == 0 || lease.pid == 0 || lease.pid == pid)
+    pid != 0 && lease.id == id && lease.pid == pid
 }
 
 pub fn finish(slot: &mut Option<CaptureLease>, pid: u32, id: u64) -> bool {

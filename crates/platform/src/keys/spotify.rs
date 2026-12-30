@@ -160,8 +160,18 @@ impl Input {
     }
 
     fn knob(&mut self, action: Action) -> bool {
-        let ctrl = self.chord.held != 0 || unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
-        let d = self.chord.knob(action, ctrl, now_ms());
+        let now = now_ms();
+        let phys_ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
+        // Resync stale tracked Ctrl bits if a key-up was missed (e.g., UAC/elevated window),
+        // while still preserving Everest's 450 ms solo-Ctrl release tolerance.
+        if !phys_ctrl && self.chord.held != 0 {
+            self.chord.held = 0;
+            if self.chord.solo {
+                self.chord.released = Some(now);
+                self.chord.solo = false;
+            }
+        }
+        let d = self.chord.knob(action, phys_ctrl, now);
         self.apply(d)
     }
 

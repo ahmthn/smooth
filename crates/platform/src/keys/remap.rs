@@ -165,6 +165,19 @@ pub fn configure(enabled: bool, paused: bool, rules: &[RemapRule]) {
     set_paused(paused);
 }
 
+/// Releases any currently held remapped target keys before unhooking.
+pub fn release_all() {
+    STATE.with_borrow_mut(|s| {
+        for slot in &mut s.active {
+            if let Some(Active::Key(key)) = slot.take() {
+                unsafe {
+                    let _ = SendInput(&[input(key, true)], size_of::<INPUT>() as i32);
+                }
+            }
+        }
+    });
+}
+
 pub fn set_paused(paused: bool) {
     PAUSED.store(paused, Relaxed);
 }

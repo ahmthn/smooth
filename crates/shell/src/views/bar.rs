@@ -1023,7 +1023,9 @@ pub fn titles(st: &State, ctx: Ctx) -> (f32, f32) {
 
 /// Visible slice `(start, end)` of `total` tasks given visible capacity `cap` and scroll offset.
 pub fn apps_window(total: usize, cap: usize, raw_offset: usize) -> (usize, usize) {
-    if cap == 0 || total <= cap {
+    if cap == 0 {
+        (0, 0)
+    } else if total <= cap {
         (0, total)
     } else {
         let start = raw_offset.min(total - cap);

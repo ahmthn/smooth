@@ -1220,6 +1220,14 @@ impl State {
         let key = self.key(monitor);
         self.cfg.bar.islands().filter(move |i| self.cfg.bar.is_on(*i, key))
     }
+    /// The number of app buttons on one screen without cloning when monitor filtering is not active.
+    pub fn task_count_on(&self, monitor: isize) -> usize {
+        if !self.own_only(monitor) && self.cfg.bar.several != Several::Apart {
+            self.tasks.len()
+        } else {
+            self.tasks_on(monitor).len()
+        }
+    }
     /// The app buttons of one screen.
     pub fn tasks_on(&self, monitor: isize) -> Vec<Task> {
         let all = self.apps_on(monitor);

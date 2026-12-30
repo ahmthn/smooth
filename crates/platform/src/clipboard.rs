@@ -139,7 +139,7 @@ fn capture_marker() -> Option<u64> {
             return None;
         }
         let handle = HGLOBAL(GetClipboardData(format).ok()?.0);
-        if GlobalSize(handle) != size_of::<u64>() {
+        if GlobalSize(handle) < size_of::<u64>() {
             return None;
         }
         let ptr = GlobalLock(handle) as *const u8;

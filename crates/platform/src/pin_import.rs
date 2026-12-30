@@ -52,19 +52,38 @@ fn decode_pin(row: RawRow) -> Option<LegacyPin> {
     Some(LegacyPin { kind, at })
 }
 
-pub fn load_legacy_pins_checked(db_path: &Path) -> std::result::Result<Vec<LegacyPin>, &'static str> {
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LegacyPinLoad {
+    pub pins: Vec<LegacyPin>,
+    pub failed: usize,
+}
+
+pub fn load_legacy_pins_checked(db_path: &Path) -> std::result::Result<LegacyPinLoad, &'static str> {
     if !db_path.is_file() {
-        return Ok(Vec::new());
+        return Ok(LegacyPinLoad::default());
     }
     let db = Db::open(db_path).ok_or("failed to open legacy pins db")?;
     let columns = db.rows(c"PRAGMA table_info(pins)", 0).ok_or("failed to inspect legacy pins schema")?;
-    let Some(sql) = select_pins(&columns) else { return Ok(Vec::new()) };
+    if columns.is_empty() {
+        return Ok(LegacyPinLoad::default());
+    }
+    let Some(sql) = select_pins(&columns) else {
+        return Err("unknown legacy pins schema");
+    };
     let rows = db.raw_rows(sql, 0).ok_or("failed to query legacy pins")?;
-    Ok(rows.into_iter().filter_map(decode_pin).collect())
+    let mut pins = Vec::with_capacity(rows.len());
+    let mut failed = 0usize;
+    for row in rows {
+        match decode_pin(row) {
+            Some(pin) => pins.push(pin),
+            None => failed += 1,
+        }
+    }
+    Ok(LegacyPinLoad { pins, failed })
 }
 
 pub fn load_legacy_pins(db_path: &Path) -> Vec<LegacyPin> {
-    load_legacy_pins_checked(db_path).unwrap_or_default()
+    load_legacy_pins_checked(db_path).map(|r| r.pins).unwrap_or_default()
 }
 
 #[cfg(test)]

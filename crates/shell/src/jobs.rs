@@ -667,10 +667,15 @@ fn read_limits(cfg: &Ai) -> Option<(Vec<Plan>, Found)> {
     all.extend(orca.into_iter().flatten());
     if cfg.antigravity {
         let (agy, _) = ask::known_antigravity();
-        // Avoid duplicating Antigravity plans already reported by Orca.
-        let has_orca_agy = all.iter().any(|p| p.maker.eq_ignore_ascii_case("Antigravity"));
-        if !has_orca_agy {
-            all.extend(agy);
+        // Per-group deduplication against Orca, keeping the fresher reading when both report a group.
+        for plan in agy {
+            if let Some(existing) = all.iter_mut().find(|p| p.maker.eq_ignore_ascii_case("Antigravity") && p.name.eq_ignore_ascii_case(&plan.name)) {
+                if plan.seen > existing.seen {
+                    *existing = plan;
+                }
+            } else {
+                all.push(plan);
+            }
         }
     }
     for s in &cfg.sources {

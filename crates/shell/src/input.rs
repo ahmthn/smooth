@@ -35,8 +35,8 @@ pub enum Grab {
         label: String,
         /// The window it is about. Two can have the same title.
         window: Option<isize>,
-        /// Media transport command identity, stable across track title/label updates.
-        media_cmd: Option<smooth_platform::media::Cmd>,
+        /// Media transport command identity + active session app, stable across track title updates.
+        media_cmd: Option<(smooth_platform::media::Cmd, String)>,
         button: Button,
         /// Whether Shift was held.
         shift: bool,
@@ -760,7 +760,7 @@ impl App {
                     _ => None,
                 };
                 let media_cmd = match &spot.act {
-                    Act::Media(c) => Some(*c),
+                    Act::Media(c) => Some((*c, self.st.track.as_ref().map(|t| t.app.clone()).unwrap_or_default())),
                     _ => None,
                 };
                 Grab::Press { win: h, slot, place, label: spot.label.clone(), window: window_of(&spot.act), media_cmd, button, shift: win::held(VK_SHIFT), x, y, drag, pin, take: spot.take }
@@ -808,9 +808,11 @@ impl App {
                 let hit = self.screens[n].hit(&self.st, x, y);
                 let Some((spot, from)) = self.screens[n].spot(slot, place).map(|(s, r)| (s.clone(), r)) else { return };
                 // The page may have changed in the meantime; then this is a different button.
-                // Media transport buttons match by command identity so song/state changes never swallow clicks.
-                let same_button = match media_cmd {
-                    Some(cmd) => matches!(spot.act, Act::Media(now) if now == cmd),
+                // Media transport buttons match by command + player identity so song title updates
+                // never swallow clicks while preventing control of a newly switched media session.
+                let same_button = match &media_cmd {
+                    Some((cmd, app)) => matches!(spot.act, Act::Media(now) if now == *cmd)
+                        && self.st.track.as_ref().is_none_or(|t| app.is_empty() || t.app == *app),
                     None => spot.label == label,
                 };
                 if hit != Some((slot, Some(place))) || !same_button || window_of(&spot.act) != window {
@@ -1146,6 +1148,28 @@ impl App {
             _ => {}
         }
         let island = self.screens[n].surface(slot).and_then(|s| if let What::Island(i) = s.what { Some(i) } else { None });
+        if turn.horiz {
+            if island == Some(Island::Apps) {
+                let monitor = self.screens[n].m.id;
+                let cap = self.screens[n].ctx.apps;
+                let total = self.st.task_count_on(monitor);
+                if cap > 0 && total > cap {
+                    self.apps_wheel += turn.delta;
+                    let steps = self.apps_wheel / 60;
+                    if steps != 0 {
+                        self.apps_wheel -= steps * 60;
+                        let max_off = total - cap;
+                        let cur = self.st.apps_scroll.get(&monitor).copied().unwrap_or(0).min(max_off) as isize;
+                        let next = (cur - steps as isize).clamp(0, max_off as isize) as usize;
+                        if next != cur as usize {
+                            self.st.apps_scroll.insert(monitor, next);
+                            self.dirty |= topic::APPS;
+                        }
+                    }
+                }
+            }
+            return;
+        }
         let keyboard = place.and_then(|p| self.screens[n].spot(slot, p)).is_some_and(|(s, _)| matches!(s.act, Act::Open(What::Menu(Menu::Keyboard))));
         if island == Some(Island::Desktops) || island.is_some() && !keyboard && self.st.cfg.bar.scrolling == Scrolling::Desktops {
             // Down is on to the next one, as in a list.
@@ -1155,7 +1179,7 @@ impl App {
         if island == Some(Island::Apps) {
             let monitor = self.screens[n].m.id;
             let cap = self.screens[n].ctx.apps;
-            let total = self.st.tasks_on(monitor).len();
+            let total = self.st.task_count_on(monitor);
             if cap > 0 && total > cap {
                 self.apps_wheel += turn.delta;
                 let steps = self.apps_wheel / 60;

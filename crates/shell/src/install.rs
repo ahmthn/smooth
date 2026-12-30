@@ -24,6 +24,9 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const REMOVE: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Smooth";
 const TASK_NAME: &str = "Smooth";
+const TASK_DESC: &str = "Smooth Shell Autostart";
+/// Cached autostart state: 0 = unknown, 1 = off, 2 = on.
+static AUTOSTART_CACHE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 fn exe() -> PathBuf {
     std::env::current_exe().unwrap_or_default()
@@ -63,6 +66,9 @@ fn build_task_xml(target: &Path, user_id: &str) -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <RegistrationInfo>\r\n\
+    <Description>{TASK_DESC}</Description>\r\n\
+  </RegistrationInfo>\r\n\
   <Triggers>\r\n\
     <LogonTrigger>\r\n\
       <Enabled>true</Enabled>\r\n\
@@ -109,18 +115,32 @@ fn encode_utf16le_bom(s: &str) -> Vec<u8> {
 
 fn decode_schtasks_output(raw: &[u8]) -> String {
     if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
-        let units: Vec<u16> = raw[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = raw[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         String::from_utf16_lossy(&units)
     } else if raw.iter().skip(1).step_by(2).take(16).filter(|&&b| b == 0).count() >= 8 {
-        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         String::from_utf16_lossy(&units)
     } else {
         String::from_utf8_lossy(raw).into_owned()
     }
 }
 
+fn schtasks_path() -> String {
+    util::system("schtasks.exe")
+}
+
+fn is_our_task(xml: &str) -> bool {
+    if xml.contains(TASK_DESC) {
+        return true;
+    }
+    task_command(xml).is_some_and(|cmd| {
+        let lower = cmd.trim().trim_matches('"').to_ascii_lowercase();
+        lower.ends_with("\\smooth.exe") || lower.ends_with("/smooth.exe") || lower == "smooth.exe"
+    })
+}
+
 fn query_task_xml() -> Option<String> {
-    let out = Command::new("schtasks.exe")
+    let out = Command::new(schtasks_path())
         .args(["/Query", "/TN", TASK_NAME, "/XML"])
         .creation_flags(CREATE_NO_WINDOW.0)
         .output()
@@ -143,7 +163,7 @@ fn task_command(xml: &str) -> Option<String> {
 }
 
 fn task_enabled() -> bool {
-    query_task_xml().is_some_and(|xml| xml.contains("LogonTrigger") && !xml.contains("<Enabled>false</Enabled>") && task_command(&xml).is_some_and(|cmd| starts(&cmd)))
+    query_task_xml().is_some_and(|xml| is_our_task(&xml) && xml.contains("LogonTrigger") && !xml.contains("<Enabled>false</Enabled>") && task_command(&xml).is_some_and(|cmd| starts(&cmd)))
 }
 
 fn create_task(target: &Path) -> bool {
@@ -151,12 +171,18 @@ fn create_task(target: &Path) -> bool {
     if user_id.is_empty() {
         return false;
     }
+    // Never overwrite an unrelated user/system task that happens to share the name.
+    if let Some(existing) = query_task_xml() {
+        if !is_our_task(&existing) {
+            return false;
+        }
+    }
     let xml = build_task_xml(target, &user_id);
     let tmp = std::env::temp_dir().join(format!("smooth_task_{}.xml", std::process::id()));
     if std::fs::write(&tmp, encode_utf16le_bom(&xml)).is_err() {
         return false;
     }
-    let ok = Command::new("schtasks.exe")
+    let ok = Command::new(schtasks_path())
         .args(["/Create", "/TN", TASK_NAME, "/XML"])
         .arg(&tmp)
         .arg("/F")
@@ -168,7 +194,10 @@ fn create_task(target: &Path) -> bool {
 }
 
 fn delete_task() {
-    let _ = Command::new("schtasks.exe")
+    if !query_task_xml().is_some_and(|xml| is_our_task(&xml)) {
+        return;
+    }
+    let _ = Command::new(schtasks_path())
         .args(["/Delete", "/TN", TASK_NAME, "/F"])
         .creation_flags(CREATE_NO_WINDOW.0)
         .output();
@@ -184,24 +213,35 @@ fn run_autostart_enabled() -> bool {
     !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| starts(&e))
 }
 pub fn autostart() -> bool {
-    task_enabled() || run_autostart_enabled()
+    use std::sync::atomic::Ordering::Relaxed;
+    match AUTOSTART_CACHE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = task_enabled() || run_autostart_enabled();
+            AUTOSTART_CACHE.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
 }
 /// The copy that was to start with Windows is gone or lies elsewhere now: then it is this one. Another copy that is
 /// still there was chosen, and stays. Never re-enables autostart if the user switched it off.
 pub fn mend_autostart() {
     if let Some(xml) = query_task_xml() {
-        if xml.contains("LogonTrigger") && !xml.contains("<Enabled>false</Enabled>") && task_command(&xml).is_some_and(|cmd| !starts(&cmd)) {
+        if is_our_task(&xml) && xml.contains("LogonTrigger") && !xml.contains("<Enabled>false</Enabled>") && task_command(&xml).is_some_and(|cmd| !starts(&cmd)) {
             let _ = create_task(&exe());
+            AUTOSTART_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         return;
     }
     if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| !starts(&e)) {
         let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()));
+        AUTOSTART_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 }
 fn set_autostart_for(target: &Path, on: bool) -> Done {
     util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
-    if on {
+    let res = if on {
         if create_task(target) {
             util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
             Ok(())
@@ -212,7 +252,9 @@ fn set_autostart_for(target: &Path, on: bool) -> Done {
         delete_task();
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
         Ok(())
-    }
+    };
+    AUTOSTART_CACHE.store(if res.is_ok() { if on { 2 } else { 1 } } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+    res
 }
 pub fn set_autostart(on: bool) -> Done {
     set_autostart_for(&exe(), on)
@@ -297,11 +339,13 @@ pub fn refresh() {
     let _ = util::reg_set_text(HKEY_CURRENT_USER, REMOVE, "DisplayVersion", env!("CARGO_PKG_VERSION"));
     let _ = util::reg_set_u32(HKEY_CURRENT_USER, REMOVE, "EstimatedSize", size);
     if let Some(xml) = query_task_xml() {
-        if xml.contains("LogonTrigger")
+        if is_our_task(&xml)
+            && xml.contains("LogonTrigger")
             && !xml.contains("<Enabled>false</Enabled>")
-            && task_command(&xml).is_some_and(|cmd| Path::new(&cmd) != to)
+            && task_command(&xml).is_some_and(|cmd| !starts(&cmd) || Path::new(&cmd) != to)
         {
             let _ = create_task(&to);
+            AUTOSTART_CACHE.store(0, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -329,7 +373,33 @@ pub fn uninstall() -> Done {
     // A folder chosen by a variable may hold more than our files.
     let ours = std::env::var_os("SMOOTH_HOME").is_none() && util::data_dir().exists();
     if ours && ask(tr("Delete your settings, notes and lists too?"), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES {
-        let _ = std::fs::remove_dir_all(util::data_dir());
+        // Preserve saved user screenshots under `tools/ultrass/Kayitlar` so uninstall never wipes captures.
+        let data = util::data_dir();
+        let captures = data.join("tools").join("ultrass").join("Kayitlar");
+        if captures.is_dir() && std::fs::read_dir(&captures).ok().and_then(|mut d| d.next()).is_some() {
+            for entry in std::fs::read_dir(&data).into_iter().flatten().flatten() {
+                let p = entry.path();
+                if p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("tools")) {
+                    for sub in std::fs::read_dir(&p).into_iter().flatten().flatten() {
+                        let sp = sub.path();
+                        if sp.file_name().is_some_and(|n| n.eq_ignore_ascii_case("ultrass")) {
+                            for leaf in std::fs::read_dir(&sp).into_iter().flatten().flatten() {
+                                let lp = leaf.path();
+                                if lp != captures {
+                                    let _ = if lp.is_dir() { std::fs::remove_dir_all(&lp) } else { std::fs::remove_file(&lp) };
+                                }
+                            }
+                        } else {
+                            let _ = if sp.is_dir() { std::fs::remove_dir_all(&sp) } else { std::fs::remove_file(&sp) };
+                        }
+                    }
+                } else {
+                    let _ = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                }
+            }
+        } else {
+            let _ = std::fs::remove_dir_all(&data);
+        }
     } else if ours {
         smooth_core::store::forget(&util::data_dir());
     }

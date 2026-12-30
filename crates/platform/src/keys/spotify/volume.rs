@@ -20,6 +20,7 @@ enum Cmd {
     Hold(bool, bool),
     Restore(u64),
     Refresh,
+    Shutdown,
 }
 
 #[implement(IAudioEndpointVolumeCallback, IMMNotificationClient)]
@@ -53,6 +54,11 @@ impl IMMNotificationClient_Impl for Listener_Impl {
 }
 
 pub(super) struct Guard(Sender<Cmd>);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let _ = self.0.send(Cmd::Shutdown);
+    }
+}
 impl Guard {
     pub(super) fn new() -> Self {
         let (tx, rx) = mpsc::channel();
@@ -159,16 +165,18 @@ unsafe fn run(own: Sender<Cmd>, rx: mpsc::Receiver<Cmd>) {
     }
 
     loop {
+        let can_retry = !held && freeze.is_none() && restore_until.is_none();
         let wake = [
             next_restore,
-            if stale_baseline && !held { freeze } else { None },
-            retry_at,
+            if (stale_baseline || retry_at.is_some()) && !held { freeze } else { None },
+            if can_retry { retry_at } else { None },
         ]
         .into_iter()
         .flatten()
         .min();
 
         let mut got_refresh = false;
+        let mut shutdown = false;
         let first = match wake {
             Some(deadline) => match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(cmd) => Some(cmd),
@@ -201,6 +209,9 @@ unsafe fn run(own: Sender<Cmd>, rx: mpsc::Receiver<Cmd>) {
                 Cmd::Refresh => {
                     got_refresh = true;
                 }
+                Cmd::Shutdown => {
+                    shutdown = true;
+                }
             }
         };
 
@@ -209,6 +220,9 @@ unsafe fn run(own: Sender<Cmd>, rx: mpsc::Receiver<Cmd>) {
         }
         while let Ok(cmd) = rx.try_recv() {
             apply_cmd(cmd);
+        }
+        if shutdown {
+            break;
         }
 
         let now = Instant::now();
@@ -223,6 +237,10 @@ unsafe fn run(own: Sender<Cmd>, rx: mpsc::Receiver<Cmd>) {
             && !held
             && freeze.is_none()
             && (got_refresh || stale_baseline || retry_due);
+
+        if retry_due && !baseline_due && !restore_due {
+            retry_at = Some(now + Duration::from_secs(1));
+        }
 
         if got_refresh && !restoring && (held || freeze.is_some()) {
             stale_baseline = true;

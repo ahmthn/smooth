@@ -2198,6 +2198,11 @@ impl App {
         for s in &self.screens {
             crate::drop::accept(s.input);
         }
+        if self.tool_capture.is_some() {
+            for s in &mut self.screens {
+                s.suspend_for_capture();
+            }
+        }
         self.st.monitor = self.screens.first().map_or(0, |s| s.m.id);
         self.st.main = self.st.monitor;
         self.st.bars = self.screens.iter().map(|s| s.m.id).collect();
@@ -2372,6 +2377,10 @@ impl App {
         }
     }
     fn tools_key_config(&self) -> keys::ToolsKeyConfig {
+        let active = !self.run.trial && !self.run.hands_off && !self.game;
+        if !active {
+            return keys::ToolsKeyConfig::default();
+        }
         let cfg = &self.st.cfg;
         let cap = &cfg.capture;
         let opt = |enabled: bool, raw: &str| (cap.enabled && enabled && !raw.trim().is_empty()).then(|| raw.to_string());
@@ -2695,6 +2704,7 @@ impl App {
             if game {
                 self.close(false);
                 self.take_keys();
+                self.sync_tools_services();
             } else {
                 self.take_over();
             }
@@ -2903,10 +2913,10 @@ impl App {
         if self.pointer_in_panel() {
             self.panel_leave_armed = true;
             self.panel_left_at = None;
-            self.later(Tick::PanelLeave, 120);
+            self.later(Tick::PanelLeave, 240);
         } else if !self.panel_leave_armed {
             self.panel_left_at = None;
-            self.later(Tick::PanelLeave, 120);
+            self.later(Tick::PanelLeave, 240);
         } else {
             let since = *self.panel_left_at.get_or_insert_with(Instant::now);
             let elapsed = since.elapsed();
@@ -2932,11 +2942,11 @@ impl App {
         self.close_menu();
         self.cancel(Tick::Unhover);
         self.cancel(Tick::PanelLeave);
-        self.panel_leave_armed = true;
+        self.panel_leave_armed = false;
         self.panel_typed = false;
         self.panel_left_at = None;
         if self.st.cfg.bar.auto_close_panels && Self::auto_closable(&what) {
-            self.after(Tick::PanelLeave, 120);
+            self.after(Tick::PanelLeave, 240);
         }
         // A screen that has just lost its bar cannot show anything.
         let monitor = monitor.filter(|m| self.screen(*m).is_some()).unwrap_or_else(|| match &self.shown.panel {
@@ -3182,6 +3192,7 @@ impl App {
         if self.shown.menu.take().is_some() {
             self.show_focus(None);
             self.dirty |= topic::VIEW;
+            self.check_panel_hover();
         }
     }
     /// Close the menu when nothing comes after it that would have the keyboard.

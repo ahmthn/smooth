@@ -447,11 +447,19 @@ fn current_tools_cfg() -> ToolsKeyConfig {
 }
 
 /// Applies dynamic Spotify, remapping, and global hotkey settings to the hook thread.
+/// Skips redundant reconfiguration when nothing changed.
 pub fn reconfigure(cfg: ToolsKeyConfig) {
-    spotify::configure(cfg.spotify_enabled, cfg.spotify_restore_volume);
-    remap::configure(cfg.remap_enabled, cfg.remap_paused, &cfg.remap_rules);
-    if let Ok(mut g) = TOOLS_CFG.get_or_init(|| Mutex::new(ToolsKeyConfig::default())).lock() {
-        *g = cfg;
+    let changed = {
+        let mut g = TOOLS_CFG.get_or_init(|| Mutex::new(ToolsKeyConfig::default())).lock().unwrap();
+        if *g == cfg {
+            false
+        } else {
+            *g = cfg;
+            true
+        }
+    };
+    if !changed {
+        return;
     }
     let hwnd = MSG_HWND.load(Relaxed);
     if hwnd != 0 {
@@ -692,6 +700,10 @@ unsafe extern "system" fn key_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
             LRESULT(0)
         }
+        WM_NCDESTROY => {
+            MSG_HWND.store(0, Relaxed);
+            LRESULT(0)
+        }
         _ => {
             if spotify::handle_message(hwnd, msg, wparam, lparam) {
                 return LRESULT(0);
@@ -759,6 +771,7 @@ pub fn start(post: Post<Key>) {
             DispatchMessageW(&m);
         }
         let _ = UnhookWindowsHookEx(h);
+        remap::release_all();
         HOTKEYS.with_borrow_mut(|slot| {
             if let Some(mut hk) = slot.take() {
                 hk.unregister_all();

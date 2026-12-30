@@ -22,20 +22,30 @@ pub fn start(link: Link) -> BrokerHandle {
 
     std::thread::spawn(move || {
         let handler = Arc::new(move |message: CaptureMessage, client_pid: u32| {
+            let clamp_str = |s: String, max: usize| -> String { s.chars().take(max).collect() };
             let response = match message {
-                CaptureMessage::PrepareCapture { id, pid, .. } => {
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    let pid = if client_pid != 0 { client_pid } else { pid };
-                    link.send(Msg::ToolPrepare { id, pid, reply: tx });
-                    rx.recv_timeout(Duration::from_millis(1200)).unwrap_or_else(|_| CaptureMessage::CaptureFailed { id, reason: "Smooth yanıt vermedi".into() })
+                CaptureMessage::PrepareCapture { id, .. } => {
+                    if client_pid == 0 {
+                        CaptureMessage::CaptureFailed { id, reason: "İstemci kimliği doğrulanamadı".into() }
+                    } else {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        link.send(Msg::ToolPrepare { id, pid: client_pid, reply: tx });
+                        rx.recv_timeout(Duration::from_millis(1200)).unwrap_or_else(|_| CaptureMessage::CaptureFailed { id, reason: "Smooth yanıt vermedi".into() })
+                    }
                 }
                 CaptureMessage::CaptureRenew { id } => {
-                    let (tx, rx) = mpsc::sync_channel(1);
-                    link.send(Msg::ToolRenew { id, pid: client_pid, reply: tx });
-                    rx.recv_timeout(Duration::from_millis(800)).unwrap_or_else(|_| CaptureMessage::CaptureFailed { id, reason: "Lease yenilenemedi".into() })
+                    if client_pid == 0 {
+                        CaptureMessage::CaptureFailed { id, reason: "İstemci kimliği doğrulanamadı".into() }
+                    } else {
+                        let (tx, rx) = mpsc::sync_channel(1);
+                        link.send(Msg::ToolRenew { id, pid: client_pid, reply: tx });
+                        rx.recv_timeout(Duration::from_millis(800)).unwrap_or_else(|_| CaptureMessage::CaptureFailed { id, reason: "Lease yenilenemedi".into() })
+                    }
                 }
                 CaptureMessage::CaptureFinished { id } => {
-                    link.send(Msg::ToolFinished { id, pid: client_pid });
+                    if client_pid != 0 {
+                        link.send(Msg::ToolFinished { id, pid: client_pid });
+                    }
                     CaptureMessage::CaptureReady { id }
                 }
                 CaptureMessage::SettingsChanged => {
@@ -43,7 +53,13 @@ pub fn start(link: Link) -> BrokerHandle {
                     CaptureMessage::CaptureReady { id: 0 }
                 }
                 CaptureMessage::Notify { id, title, detail, kind, duration_ms } => {
-                    link.send(Msg::ToolNotify { id, title, detail, kind, duration_ms });
+                    link.send(Msg::ToolNotify {
+                        id,
+                        title: clamp_str(title, 120),
+                        detail: clamp_str(detail, 240),
+                        kind,
+                        duration_ms: duration_ms.min(30_000),
+                    });
                     CaptureMessage::CaptureReady { id }
                 }
                 CaptureMessage::ClearToast { id } => {

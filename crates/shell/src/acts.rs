@@ -1093,9 +1093,19 @@ impl App {
             Field::KeySrc | Field::KeyDst => {
                 let src = self.st.draft(Field::KeySrc).trim().to_string();
                 let dst = self.st.draft(Field::KeyDst).trim().to_string();
-                if smooth_platform::keys::hotkeys::parse_hotkey(&src).is_some() && smooth_platform::keys::hotkeys::parse_hotkey(&dst).is_some() {
+                if let (Some(src_spec), Some(_)) = (
+                    smooth_platform::keys::hotkeys::parse_hotkey(&src),
+                    smooth_platform::keys::hotkeys::parse_hotkey(&dst),
+                ) {
                     self.set(|c| {
-                        c.keyboard.mappings.push(smooth_core::tools_config::KeyMapRule { src, dst, enabled: true });
+                        // Replace any existing rule with the same normalized source key so shadows never accumulate.
+                        if let Some(existing) = c.keyboard.mappings.iter_mut().find(|m| smooth_platform::keys::hotkeys::parse_hotkey(&m.src) == Some(src_spec)) {
+                            existing.src = src.clone();
+                            existing.dst = dst.clone();
+                            existing.enabled = true;
+                        } else {
+                            c.keyboard.mappings.push(smooth_core::tools_config::KeyMapRule { src: src.clone(), dst: dst.clone(), enabled: true });
+                        }
                     });
                     self.st.drafts.remove(&Field::KeySrc);
                     self.st.drafts.remove(&Field::KeyDst);

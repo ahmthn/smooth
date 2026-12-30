@@ -278,6 +278,8 @@ pub struct Overlay {
     hide_at: Option<Instant>,
     /// The showing window is gone from the screen.
     out: bool,
+    /// Input window hidden for game mode.
+    vanished: std::cell::Cell<bool>,
     /// Temporarily hidden while an integrated screen capture grabs the desktop.
     capture_suspended: bool,
 }
@@ -361,6 +363,7 @@ impl Overlay {
             guest: 0,
             hide_at: None,
             out: false,
+            vanished: std::cell::Cell::new(game),
             capture_suspended: false,
         };
         if !covered {
@@ -1269,6 +1272,9 @@ impl Overlay {
     fn wake(&mut self) {
         self.hide_at = None;
         self.out = false;
+        if self.capture_suspended {
+            return;
+        }
         win::visible(self.show, true);
         self.lift_up(self.show);
         self.lift_up(self.input);
@@ -1295,13 +1301,16 @@ impl Overlay {
         }
         self.capture_suspended = false;
         let show_on = !self.out && (self.side != Side::Gone || self.hide_at.is_some());
+        let input_on = !self.vanished.get();
         win::visible(self.show, show_on);
-        win::visible(self.input, true);
+        win::visible(self.input, input_on);
         self.mask(st);
         if show_on {
             self.lift_up(self.show);
         }
-        self.lift_up(self.input);
+        if input_on {
+            self.lift_up(self.input);
+        }
     }
     /// Take the clicks of the whole screen, or only those on what is there. At once, and not with the next picture: what
     /// lies below must never be out of reach for longer than there is something to close.
@@ -1422,7 +1431,10 @@ impl Overlay {
     }
     /// For games: not even the thread at the edge stays.
     pub fn vanish(&self, gone: bool) {
-        win::visible(self.input, !gone);
+        self.vanished.set(gone);
+        if !self.capture_suspended {
+            win::visible(self.input, !gone);
+        }
     }
 
     fn span(&mut self, deep: i32) {

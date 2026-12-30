@@ -87,15 +87,18 @@ pub fn known(who: Who) -> (Option<Plan>, Outcome) {
 /// Cached multi-plan state for Antigravity (`agy usage --json`), which returns
 /// separate Gemini and Claude/GPT model-group plans in one CLI call.
 struct AgyMemory {
+    gen: u64,
     at: Option<i64>,
+    ok_at: Option<i64>,
     fails: u32,
     outcome: Outcome,
     plans: Vec<Plan>,
 }
-static AGY: Mutex<AgyMemory> = Mutex::new(AgyMemory { at: None, fails: 0, outcome: Outcome::None, plans: vec![] });
+static AGY: Mutex<AgyMemory> = Mutex::new(AgyMemory { gen: 0, at: None, ok_at: None, fails: 0, outcome: Outcome::None, plans: vec![] });
 
 const AGY_TTL: i64 = 295;
 const AGY_FORCE_MIN: i64 = 15;
+const AGY_MAX_STALE: i64 = 3600;
 
 impl AgyMemory {
     fn backoff(&self) -> i64 {
@@ -128,33 +131,46 @@ pub fn known_antigravity() -> (Vec<Plan>, Outcome) {
 
 pub fn forget_antigravity() {
     let mut m = AGY.lock().unwrap();
-    *m = AgyMemory { at: None, fails: 0, outcome: Outcome::None, plans: vec![] };
+    let next = m.gen.wrapping_add(1);
+    *m = AgyMemory { gen: next, at: None, ok_at: None, fails: 0, outcome: Outcome::None, plans: vec![] };
 }
 
 pub fn ask_antigravity(by: Audience, force: bool) -> bool {
-    {
+    let my_gen = {
         let mut m = AGY.lock().unwrap();
         let now = util::now();
         if !m.due(now, by, force) {
             return false;
         }
         m.at = Some(now);
-    }
+        m.gen
+    };
     let answer = find_agy().ok_or(Outcome::Missing).and_then(|exe| antigravity(&exe, &util::data_dir(), PATIENCE));
     let mut m = AGY.lock().unwrap();
+    if m.gen != my_gen {
+        return false;
+    }
+    let now = util::now();
     match answer {
         Ok(plans) if !plans.is_empty() => {
             m.plans = plans;
+            m.ok_at = Some(now);
             m.fails = 0;
             m.outcome = Outcome::Limits;
         }
         Ok(_) => {
             m.fails = m.fails.saturating_add(1);
             m.outcome = Outcome::Nothing;
+            if m.ok_at.is_some_and(|t| now.saturating_sub(t) > AGY_MAX_STALE) {
+                m.plans.clear();
+            }
         }
         Err(o) => {
             m.fails = m.fails.saturating_add(1);
             m.outcome = o;
+            if m.ok_at.is_some_and(|t| now.saturating_sub(t) > AGY_MAX_STALE) {
+                m.plans.clear();
+            }
         }
     }
     true
