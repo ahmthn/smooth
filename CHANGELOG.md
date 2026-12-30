@@ -3,6 +3,15 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.5
+
+### New & Improved
+
+- **Volume bar speaker mute**: Clicking the speaker icon on the Quick Settings volume slider toggles mute/unmute directly (with circular hover feedback, RTL mirroring, wheel volume support, and exact slider math).
+- **Unified expanded audio panel**: Expanding the volume bar chevron now shows the full audio controls inline — output device switcher, Windows Sound & App Volume settings shortcuts, and the per-app volume mixer.
+- **Wide Hotspot tile ("Ağ paylaşımı")**: Promoted Mobile Hotspot to a wide Quick Settings tile in the default top 2×2 grid with async WinRT switching, active client count/SSID, and one-time migration for all untouched default wide grids (even when small tiles were customized).
+- **Show desktop corner button by default**: Enabled `show-desktop` in the bottom-right corner (`bar.right`) out of the box on fresh installs and layout resets.
+
 ## 0.7.4
 
 ### Changed

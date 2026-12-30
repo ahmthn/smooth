@@ -930,20 +930,7 @@ pub struct QuickCfg {
 }
 
 const QUICK_LAYOUT_VERSION: u8 = 1;
-const LEGACY_TILES_072: &[Tile] = &[
-    Tile::Network,
-    Tile::Bluetooth,
-    Tile::Sound,
-    Tile::Power,
-    Tile::Quiet,
-    Tile::Focus,
-    Tile::Theme,
-    Tile::Screenshot,
-    Tile::ColourPicker,
-    Tile::NightLight,
-    Tile::Cast,
-    Tile::Accessibility,
-];
+const LEGACY_WIDE_072: &[Tile] = &[Tile::Network, Tile::Bluetooth, Tile::Sound, Tile::Power];
 
 impl QuickCfg {
     pub fn toggle(&mut self, t: Tile) {
@@ -1435,9 +1422,10 @@ impl Config {
             }
         }
         // Up to 0.7.2 the default 2x2 wide grid had Sound instead of Hotspot.
-        // Migrate legacy untouched defaults once; leave customized tile lists alone.
+        // Migrate untouched default wide grids once (even if small tiles were customized); leave custom wide layouts alone.
         if t.get("quick").is_some_and(|q| q.get("layout_version").is_none()) {
-            if c.quick.tiles == LEGACY_TILES_072 {
+            let wide: Vec<Tile> = c.quick.tiles.iter().copied().filter(|tile| tile.wide()).collect();
+            if wide == LEGACY_WIDE_072 {
                 for tile in &mut c.quick.tiles {
                     if *tile == Tile::Sound {
                         *tile = Tile::Hotspot;
@@ -1605,7 +1593,12 @@ mod tests {
         // Once migrated (layout_version = 1), manually restoring Sound stays untouched.
         let manual = "[quick]\nlayout_version = 1\ntiles = [\"network\", \"bluetooth\", \"sound\", \"power\", \"quiet\", \"focus\", \"theme\", \"screenshot\", \"colour-picker\", \"night-light\", \"cast\", \"accessibility\"]\n";
         assert_eq!(Config::parse(manual).quick.tiles[2], Sound);
-        // Custom tile lists without layout_version are never clobbered.
+        // Custom small tiles still migrate an untouched default wide grid.
+        let custom_small = "[quick]\ntiles = [\"network\", \"bluetooth\", \"sound\", \"power\", \"dark-mode\"]\n";
+        let custom_small_cfg = Config::parse(custom_small);
+        assert_eq!(custom_small_cfg.quick.tiles, [Network, Bluetooth, Hotspot, Power, DarkMode]);
+        assert_eq!(custom_small_cfg.quick.layout_version, QUICK_LAYOUT_VERSION);
+        // Custom wide tile lists without layout_version are never clobbered.
         let custom = "[quick]\ntiles = [\"network\", \"sound\", \"power\"]\n";
         let custom_cfg = Config::parse(custom);
         assert_eq!(custom_cfg.quick.tiles, [Network, Sound, Power]);
