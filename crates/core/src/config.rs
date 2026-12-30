@@ -3,6 +3,7 @@ use crate::agents::Maker;
 use crate::color::Color;
 use crate::feeds::Town;
 use crate::stash::Stash;
+use crate::tools_config::{CaptureCfg, KeyboardCfg, SpotifyCfg, ZoomCfg};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -333,6 +334,10 @@ pub struct Config {
     pub feeds: Feeds,
     pub ai: Ai,
     pub tools: Tools,
+    pub capture: CaptureCfg,
+    pub keyboard: KeyboardCfg,
+    pub spotify: SpotifyCfg,
+    pub zoom: ZoomCfg,
 }
 
 /// Something of Windows another program can stand in for.
@@ -484,6 +489,8 @@ pub struct Bar {
     pub apps_on: AppsOn,
     /// Open panels beside the bar without moving its islands.
     pub floating_panels: bool,
+    /// Close bar panels shortly after the pointer leaves them.
+    pub auto_close_panels: bool,
     pub hide: Hide,
     /// The edge lights up under the pointer that calls the bar.
     pub edge_glow: bool,
@@ -1058,6 +1065,8 @@ pub struct Ai {
     /// Read what the Claude app and Claude Code tell.
     pub claude: bool,
     pub codex: bool,
+    /// Read quota from Antigravity CLI (`agy usage --json`).
+    pub antigravity: bool,
     /// Ask Claude Code itself, which starts it for a moment. The same for Codex.
     pub ask_claude: bool,
     pub ask_codex: bool,
@@ -1139,6 +1148,7 @@ impl Default for Bar {
             screens: BTreeMap::new(),
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
+            auto_close_panels: true,
             hide: Hide::Never,
             edge_glow: true,
             line: false,
@@ -1314,6 +1324,7 @@ impl Default for Ai {
             t3: true,
             claude: true,
             codex: true,
+            antigravity: true,
             ask_claude: false,
             ask_codex: false,
             orca: false,
@@ -1383,7 +1394,19 @@ impl Config {
             feeds: section(&t, "feeds"),
             ai: section(&t, "ai"),
             tools: section(&t, "tools"),
+            capture: section(&t, "capture"),
+            keyboard: section(&t, "keyboard"),
+            spotify: section(&t, "spotify"),
+            zoom: section(&t, "zoom"),
         };
+        // Custom v0.6.x migration: alerts.hide_windows_banners -> alerts.only_ours.
+        if let Some(hide) = t.get("alerts").filter(|a| a.get("only_ours").is_none()).and_then(|a| a.get("hide_windows_banners")?.as_bool()) {
+            c.alerts.only_ours = hide;
+        }
+        // Custom v0.6.x migration: users with live Codex enabled keep ask_codex active unless explicitly set.
+        if t.get("ai").is_some_and(|a| a.get("ask_codex").is_none() && a.get("codex").and_then(|v| v.as_bool()) == Some(true)) {
+            c.ai.ask_codex = true;
+        }
         // Up to 0.6 there was one row, and at its end the button for the desktop went to the corner by itself.
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {
             c.bar.put(Island::ShowDesktop, Some(Zone::Right));
@@ -1427,6 +1450,7 @@ impl Config {
             self.look.accent.clear();
         }
         self.alerts.seconds = self.alerts.seconds.clamp(2, 60);
+        self.capture.repair();
         self.home.focus_minutes = self.home.focus_minutes.clamp(1, 240);
         self.home.break_minutes = self.home.break_minutes.clamp(0, 60);
         self.home.remind_minutes = self.home.remind_minutes.clamp(0, 24 * 60);

@@ -7,22 +7,33 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The clipboard can report the same capture more than once. Use the stash's
-/// content identity, never a global cooldown that would swallow different shots.
+/// Tagged captures and untagged clipboard images have independent ID spaces.
 #[derive(Default)]
-pub struct ShotOffers(Option<(u64, Instant)>);
+pub struct ShotOffers {
+    content: Option<(u64, Instant)>,
+    capture: Option<(u64, Instant)>,
+}
 
 impl ShotOffers {
     pub fn accept(&mut self, id: u64, now: Instant) -> bool {
-        if self.0.is_some_and(|(last, at)| last == id && now.saturating_duration_since(at) < Duration::from_millis(1250)) {
+        if self.content.is_some_and(|(last, at)| last == id && now.saturating_duration_since(at) < Duration::from_millis(1250)) {
             return false;
         }
-        self.0 = Some((id, now));
+        self.content = Some((id, now));
+        true
+    }
+
+    /// Two captures of identical pixels still deserve separate flights.
+    pub fn accept_capture(&mut self, capture_id: u64, now: Instant) -> bool {
+        if self.capture.is_some_and(|(last, at)| last == capture_id && now.saturating_duration_since(at) < Duration::from_secs(10)) {
+            return false;
+        }
+        self.capture = Some((capture_id, now));
         true
     }
 
     pub fn recent(&self, now: Instant) -> bool {
-        self.0.is_some_and(|(_, at)| now.saturating_duration_since(at) < Duration::from_secs(5))
+        [self.content, self.capture].into_iter().flatten().any(|(_, at)| now.saturating_duration_since(at) < Duration::from_secs(5))
     }
 }
 
@@ -258,6 +269,18 @@ impl Stash {
     /// How many pictures go with that many texts and files. They are larger, and fewer are needed.
     pub const fn pictures(others: usize) -> usize {
         others * 2 / 5
+    }
+    /// Append legacy pins in their original newest-first order, behind existing
+    /// items. Importing history must never evict an unrelated clipboard item.
+    pub fn import_pinned(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> bool {
+        if let Some(item) = self.items.iter_mut().find(|item| item.kind == kind) {
+            item.pinned = true;
+            item.picture = item.picture.or(picture);
+            return false;
+        }
+        self.next = self.items.iter().map(|i| i.id).fold(self.next, u64::max) + 1;
+        self.items.push(StashItem { id: self.next, at, pinned: true, kind, picture });
+        true
     }
     /// The same thing copied again moves up. Returns image files that fell out.
     pub fn push(&mut self, kind: StashKind, at: i64, picture: Option<Picture>) -> Vec<String> {

@@ -1,0 +1,15 @@
+[package]
+name = "ultrass-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+ultrass-imaging.workspace = true
+ultrass-platform.workspace = true
+ultrass-protocol.workspace = true
+ultrass-storage.workspace = true
+ultrass-ui.workspace = true
+windows.workspace = true
+windows-core.workspace = true

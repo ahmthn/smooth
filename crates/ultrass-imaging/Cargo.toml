@@ -1,0 +1,17 @@
+[package]
+name = "ultrass-imaging"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+base64.workspace = true
+fast_image_resize.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tiff.workspace = true
+windows.workspace = true
+windows-core.workspace = true

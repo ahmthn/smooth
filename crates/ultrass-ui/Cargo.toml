@@ -1,0 +1,19 @@
+[package]
+name = "ultrass-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+smooth-compose.workspace = true
+smooth-motion.workspace = true
+smooth-shapes.workspace = true
+thiserror.workspace = true
+ultrass-imaging.workspace = true
+ultrass-platform.workspace = true
+ultrass-protocol.workspace = true
+ultrass-storage.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+windows-numerics.workspace = true
