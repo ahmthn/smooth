@@ -1072,7 +1072,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         bluetooth: Some(true),
         airplane: Some(false),
         flight: false,
-        hotspot: Some(false),
+        hotspot: os::net::HotspotState { enabled: Some(false), ..Default::default() },
         vpns: vec![vpn("Office", true), vpn("Home", false), vpn("University", false)],
         networks: vec![wifi("Lighthouse", 90, true, true, true), wifi("Harbour Guest", 70, false, false, false), wifi("Library", 40, true, false, false)],
         blocked: false,

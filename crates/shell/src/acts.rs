@@ -531,7 +531,10 @@ impl App {
                 self.dirty |= topic::NET;
             }
             Act::Hotspot(on) => {
-                self.st.net.hotspot = Some(on);
+                if self.st.net.hotspot.busy() {
+                    return;
+                }
+                self.st.net.hotspot.pending = Some(on);
                 self.switch(net::Cmd::Hotspot(on));
                 self.dirty |= topic::NET;
             }

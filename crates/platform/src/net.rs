@@ -1,5 +1,6 @@
 //! Connection, Wi-Fi networks, Bluetooth.
 use crate::vpn::{self, Vpn};
+pub use crate::hotspot::HotspotState;
 use crate::{headset, hotspot, Post};
 pub use smooth_core::bluetooth::Bluetooth;
 use smooth_core::bluetooth::{devices, kind, Level, Paired};
@@ -53,7 +54,7 @@ pub struct Net {
     /// Airplane mode, chosen in Windows or here. Wi-Fi and Bluetooth can still be switched on in that of Windows.
     pub flight: bool,
     /// Whether the connection is shared, as far as that is watched.
-    pub hotspot: Option<bool>,
+    pub hotspot: HotspotState,
     /// Also only those that are watched.
     pub vpns: Vec<Vpn>,
     /// The one that is being connected, or let go.
@@ -76,7 +77,8 @@ impl Net {
     /// Leave the switches as they are shown, because this was read before one of them was used.
     pub fn keep_switches(&mut self, shown: &Net) {
         (self.wifi, self.bluetooth) = (shown.wifi, shown.bluetooth);
-        (self.airplane, self.hotspot) = (shown.airplane, shown.hotspot);
+        self.airplane = shown.airplane;
+        self.hotspot = shown.hotspot.clone();
     }
     pub fn asked(&self, d: &Bluetooth) -> Option<Asked> {
         self.asked.iter().find(|a| a.device == d.container).copied()
@@ -157,6 +159,10 @@ pub enum Cmd {
     /// Switch off everything that sends, or bring back what was on.
     Airplane(bool),
     Hotspot(bool),
+    /// Async hotspot switch completed.
+    HotspotDone { id: u64, target: bool, success: bool },
+    /// Timed hotspot poll (in-flight timeout, transition follow-up, or active client count refresh).
+    HotspotPoll,
     /// Connect a VPN, or let it go.
     Vpn(String, bool),
     /// Whether that worked.
@@ -387,13 +393,9 @@ impl Scan {
             (WlanScan(w.handle, &w.interface, None, None, None) == 0).then_some(scan)
         }
     }
+    #[cfg(test)]
     fn next(rx: &Receiver<Cmd>, until: Option<Instant>) -> Option<Cmd> {
-        let Some(until) = until else { return rx.recv().ok() };
-        match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok(c) => Some(c),
-            Err(RecvTimeoutError::Timeout) => Some(Cmd::Scanned(until)),
-            Err(RecvTimeoutError::Disconnected) => None,
-        }
+        next_cmd(rx, until, None)
     }
 }
 
@@ -522,6 +524,181 @@ impl Attempts {
     }
 }
 
+const HOTSPOT_TIMEOUT: Duration = Duration::from_secs(15);
+const HOTSPOT_TRANSITION_POLL: Duration = Duration::from_millis(700);
+const HOTSPOT_ACTIVE_POLL: Duration = Duration::from_secs(4);
+const HOTSPOT_REFRESH_COALESCE: Duration = Duration::from_millis(250);
+const HOTSPOT_TRANSITION_RETRIES: u8 = 10;
+
+/// In-flight async hotspot switch kept locked until the WinRT worker finishes.
+struct HotspotOp {
+    id: u64,
+    deadline: Instant,
+    timed_out: bool,
+}
+
+/// Coordinates async hotspot switching, timeout reconciliation, and low-frequency polling.
+#[derive(Default)]
+struct HotspotCtl {
+    op_id: u64,
+    in_flight: Option<HotspotOp>,
+    transition_polls: u8,
+    pending_refresh: bool,
+    last_read: Option<Instant>,
+    next_poll: Option<Instant>,
+}
+
+impl HotspotCtl {
+    fn begin(&mut self, target: bool, now: Instant, state: &mut HotspotState) -> Option<u64> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        self.op_id += 1;
+        let id = self.op_id;
+        self.in_flight = Some(HotspotOp { id, deadline: now + HOTSPOT_TIMEOUT, timed_out: false });
+        self.transition_polls = 0;
+        self.pending_refresh = false;
+        self.next_poll = None;
+        state.pending = Some(target);
+        Some(id)
+    }
+    /// Returns `true` when Windows settings should be opened to explain a confirmed failure.
+    fn finish(&mut self, id: u64, target: bool, success: bool, reading: hotspot::Reading, now: Instant, watch: bool, state: &mut HotspotState) -> bool {
+        let Some(op) = self.in_flight.as_ref() else { return false };
+        if op.id != id {
+            return false;
+        }
+        let timed_out = op.timed_out;
+        self.in_flight = None;
+        state.pending = None;
+        self.apply_reading(reading, now, watch, state);
+        watch && !timed_out && !success && state.enabled != Some(target) && !state.transitioning
+    }
+    fn refresh(&mut self, now: Instant, watch: bool, force: bool, state: &mut HotspotState, read: impl FnOnce() -> hotspot::Reading) {
+        if !watch {
+            self.pending_refresh = false;
+            self.transition_polls = 0;
+            self.next_poll = None;
+            return;
+        }
+        let since = self.last_read.map(|t| now.saturating_duration_since(t));
+        if force || since.is_none_or(|d| d >= HOTSPOT_REFRESH_COALESCE) {
+            self.pending_refresh = false;
+            self.apply_reading(read(), now, watch, state);
+        } else {
+            self.pending_refresh = true;
+            let trailing = self.last_read.unwrap() + HOTSPOT_REFRESH_COALESCE;
+            self.schedule(now, watch, state);
+            self.next_poll = Some(self.next_poll.map_or(trailing, |p| p.min(trailing)));
+        }
+    }
+    fn on_poll(&mut self, now: Instant, watch: bool, state: &mut HotspotState, read: impl FnOnce() -> hotspot::Reading) {
+        if let Some(op) = self.in_flight.as_mut() {
+            if !op.timed_out && now >= op.deadline {
+                // Stop blocking the UI spinner, but keep `in_flight` locked until the WinRT worker finishes.
+                op.timed_out = true;
+                state.pending = None;
+                self.pending_refresh = false;
+                self.apply_reading(read(), now, watch, state);
+                return;
+            }
+        }
+        if !watch {
+            self.pending_refresh = false;
+            self.transition_polls = 0;
+            self.next_poll = None;
+            return;
+        }
+        if self.pending_refresh {
+            self.pending_refresh = false;
+            self.apply_reading(read(), now, watch, state);
+            return;
+        }
+        if state.transitioning && self.transition_polls > 0 {
+            self.transition_polls -= 1;
+            let reading = read();
+            self.apply_reading(reading, now, watch, state);
+            if state.transitioning && self.transition_polls == 0 {
+                // Never leave the tile permanently locked if Windows stays in transition.
+                state.transitioning = false;
+                self.schedule(now, watch, state);
+            }
+            return;
+        }
+        if state.enabled == Some(true) {
+            self.apply_reading(read(), now, watch, state);
+            return;
+        }
+        self.schedule(now, watch, state);
+    }
+    fn apply_reading(&mut self, reading: hotspot::Reading, now: Instant, watch: bool, state: &mut HotspotState) {
+        let was_transitioning = state.transitioning;
+        state.apply(reading);
+        self.last_read = Some(now);
+        if state.transitioning && watch {
+            if !was_transitioning {
+                self.transition_polls = HOTSPOT_TRANSITION_RETRIES;
+            }
+        } else {
+            self.transition_polls = 0;
+        }
+        self.schedule(now, watch, state);
+    }
+    fn schedule(&mut self, now: Instant, watch: bool, state: &HotspotState) {
+        self.next_poll = if !watch || self.in_flight.as_ref().is_some_and(|op| !op.timed_out) {
+            None
+        } else if self.pending_refresh {
+            Some(self.last_read.map_or(now, |t| t + HOTSPOT_REFRESH_COALESCE))
+        } else if state.transitioning && self.transition_polls > 0 {
+            Some(now + HOTSPOT_TRANSITION_POLL)
+        } else if state.enabled == Some(true) {
+            Some(now + HOTSPOT_ACTIVE_POLL)
+        } else {
+            None
+        };
+    }
+    fn deadline(&self) -> Option<Instant> {
+        let op_deadline = self.in_flight.as_ref().filter(|op| !op.timed_out).map(|op| op.deadline);
+        match (op_deadline, self.next_poll) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
+fn next_cmd(rx: &Receiver<Cmd>, scan_until: Option<Instant>, hotspot_until: Option<Instant>) -> Option<Cmd> {
+    enum Which {
+        Scan(Instant),
+        Hotspot(Instant),
+    }
+    let next = match (scan_until, hotspot_until) {
+        (Some(s), Some(h)) if s <= h => Some(Which::Scan(s)),
+        (Some(_), Some(h)) => Some(Which::Hotspot(h)),
+        (Some(s), None) => Some(Which::Scan(s)),
+        (None, Some(h)) => Some(Which::Hotspot(h)),
+        (None, None) => None,
+    };
+    let Some(which) = next else { return rx.recv().ok() };
+    let until = match which {
+        Which::Scan(t) | Which::Hotspot(t) => t,
+    };
+    let now = Instant::now();
+    if until <= now {
+        return Some(match which {
+            Which::Scan(t) => Cmd::Scanned(t),
+            Which::Hotspot(_) => Cmd::HotspotPoll,
+        });
+    }
+    match rx.recv_timeout(until - now) {
+        Ok(c) => Some(c),
+        Err(RecvTimeoutError::Timeout) => Some(match which {
+            Which::Scan(t) => Cmd::Scanned(t),
+            Which::Hotspot(_) => Cmd::HotspotPoll,
+        }),
+        Err(RecvTimeoutError::Disconnected) => None,
+    }
+}
+
 /// `changed` hears of devices that come and go, while they are watched.
 pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
     let (tx, rx) = channel();
@@ -549,12 +726,14 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
         let mut net = Net::default();
         let mut seen = Seen::default();
         let mut pending: Option<Scan> = None;
+        let mut hotspot_ctl = HotspotCtl::default();
         let mut last = None;
         let mut attempts = Attempts::default();
         let mut cmd = Cmd::Refresh;
         loop {
             let mut scan = matches!(cmd, Cmd::Scan);
             let mut devices = matches!(cmd, Cmd::Devices);
+            let mut read_hotspot: Option<bool> = matches!(cmd, Cmd::Refresh).then_some(false);
             net.switched += matches!(cmd, Cmd::WifiPower(_) | Cmd::BluetoothPower(_) | Cmd::Airplane(_) | Cmd::Hotspot(_)) as u32;
             match cmd {
                 Cmd::Scanned(until) => {
@@ -570,10 +749,25 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
                     devices = true;
                 }
                 Cmd::Hotspot(on) => {
-                    if !hotspot::switch(on) {
+                    if let Some(id) = hotspot_ctl.begin(on, Instant::now(), &mut net.hotspot) {
+                        last = Some(net.clone());
+                        post(net.clone());
+                        let own = own.clone();
+                        crate::util::thread("hotspot", move || {
+                            let success = hotspot::switch(on);
+                            let _ = own.send(Cmd::HotspotDone { id, target: on, success });
+                        });
+                    }
+                }
+                Cmd::HotspotDone { id, target, success } => {
+                    let reading = hotspot::read();
+                    if hotspot_ctl.finish(id, target, success, reading, Instant::now(), watch.hotspot, &mut net.hotspot) {
                         // There it says what is missing.
                         crate::util::open(hotspot::PAGE);
                     }
+                }
+                Cmd::HotspotPoll => {
+                    hotspot_ctl.on_poll(Instant::now(), watch.hotspot, &mut net.hotspot, hotspot::read);
                 }
                 Cmd::Vpn(name, on) => {
                     net.dialing = Some((name.clone(), on));
@@ -590,7 +784,15 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
                         crate::util::open(vpn::PAGE);
                     }
                 }
-                Cmd::Watch(w) => watch = w,
+                Cmd::Watch(w) => {
+                    let enabled_now = w.hotspot && !watch.hotspot;
+                    watch = w;
+                    if enabled_now {
+                        read_hotspot = Some(true);
+                    } else if !watch.hotspot {
+                        hotspot_ctl.refresh(Instant::now(), false, false, &mut net.hotspot, hotspot::read);
+                    }
+                }
                 Cmd::Airplane(on) => {
                     flight = on;
                     let list = hush.set(&resting(&radios()), on);
@@ -682,8 +884,8 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
             let on = |k| all.iter().find(|r| is(r, k)).map(sends);
             (net.wifi, net.bluetooth, net.airplane) = (on(RadioKind::WiFi), on(RadioKind::Bluetooth), out(&resting(&all)));
             net.flight = flight && net.airplane == Some(true) || crate::util::reg_u32(HKEY_LOCAL_MACHINE, AIRPLANE, "") == Some(1);
-            if watch.hotspot {
-                net.hotspot = hotspot::get();
+            if let Some(force) = read_hotspot {
+                hotspot_ctl.refresh(Instant::now(), watch.hotspot, force, &mut net.hotspot, hotspot::read);
             }
             if watch.vpn {
                 net.vpns = vpn::list();
@@ -708,7 +910,7 @@ pub fn start(post: Post<Net>, changed: Post<()>) -> Sender<Cmd> {
                 last = Some(net.clone());
                 post(net.clone());
             }
-            let Some(c) = Scan::next(&rx, pending.as_ref().map(|s| s.notice.until)) else { break };
+            let Some(c) = next_cmd(&rx, pending.as_ref().map(|s| s.notice.until), hotspot_ctl.deadline()) else { break };
             cmd = c;
         }
     });
@@ -896,5 +1098,87 @@ mod tests {
         assert_eq!(n.failed, None);
         n.joined("new", true);
         assert_eq!((n.joining, n.failed), (None, None));
+    }
+    #[test]
+    fn hotspot_ctl_guards_duplicates_stale_results_and_timeouts() {
+        let mut ctl = HotspotCtl::default();
+        let mut st = HotspotState { enabled: Some(false), ..Default::default() };
+        let t0 = Instant::now();
+
+        // First switch starts in-flight; duplicate click is ignored.
+        let id = ctl.begin(true, t0, &mut st).unwrap();
+        assert_eq!(st.pending, Some(true));
+        assert!(st.busy() && st.active());
+        assert!(ctl.begin(false, t0, &mut st).is_none());
+
+        // Stale completion ID does not clear the active operation.
+        assert!(!ctl.finish(id + 99, true, false, hotspot::Reading::Off, t0 + Duration::from_secs(1), true, &mut st));
+        assert_eq!(st.pending, Some(true));
+
+        // Confirmed success applies active clients + SSID and schedules active poll.
+        let on = hotspot::Reading::On { clients: Some(2), ssid: Some("MyPC".into()) };
+        assert!(!ctl.finish(id, true, true, on, t0 + Duration::from_secs(2), true, &mut st));
+        assert_eq!((st.enabled, st.pending, st.clients, st.ssid.as_deref()), (Some(true), None, Some(2), Some("MyPC")));
+        assert!(ctl.deadline().is_some());
+
+        // Stopping watch clears periodic polling.
+        let mut reads = 0;
+        ctl.refresh(t0 + Duration::from_secs(3), false, false, &mut st, || {
+            reads += 1;
+            hotspot::Reading::Off
+        });
+        assert_eq!(reads, 0);
+        assert!(ctl.deadline().is_none());
+
+        // Failed toggle opens Windows settings only when state did not reach target.
+        let id2 = ctl.begin(false, t0 + Duration::from_secs(4), &mut st).unwrap();
+        let still_on = hotspot::Reading::On { clients: Some(1), ssid: Some("MyPC".into()) };
+        assert!(ctl.finish(id2, false, false, still_on, t0 + Duration::from_secs(5), true, &mut st));
+        assert_eq!((st.enabled, st.pending), (Some(true), None));
+
+        // Timeout clears pending UI spinner, keeps lock until late completion, and reconciles on finish.
+        let id3 = ctl.begin(false, t0 + Duration::from_secs(6), &mut st).unwrap();
+        ctl.on_poll(t0 + Duration::from_secs(25), true, &mut st, || hotspot::Reading::On { clients: Some(1), ssid: Some("MyPC".into()) });
+        assert_eq!((st.enabled, st.pending), (Some(true), None));
+        assert!(ctl.begin(false, t0 + Duration::from_secs(26), &mut st).is_none());
+        assert!(!ctl.finish(id3, false, true, hotspot::Reading::Off, t0 + Duration::from_secs(27), true, &mut st));
+        assert_eq!(st.enabled, Some(false));
+        assert!(ctl.begin(true, t0 + Duration::from_secs(28), &mut st).is_some());
+        let id4 = ctl.op_id;
+        // Panel closed suppresses automatic settings popup on failure and stops polling.
+        assert!(!ctl.finish(id4, true, false, hotspot::Reading::Off, t0 + Duration::from_secs(29), false, &mut st));
+        assert!(ctl.deadline().is_none());
+
+        // Coalesced refresh schedules a trailing poll so the final event is never lost.
+        ctl.refresh(t0 + Duration::from_secs(30), true, true, &mut st, || hotspot::Reading::Off);
+        let mut trailing_reads = 0;
+        ctl.refresh(t0 + Duration::from_secs(30) + Duration::from_millis(100), true, false, &mut st, || {
+            trailing_reads += 1;
+            hotspot::Reading::Off
+        });
+        assert_eq!(trailing_reads, 0);
+        assert!(ctl.deadline().is_some());
+        ctl.on_poll(t0 + Duration::from_secs(30) + Duration::from_millis(300), true, &mut st, || {
+            trailing_reads += 1;
+            hotspot::Reading::On { clients: Some(0), ssid: None }
+        });
+        assert_eq!((trailing_reads, st.enabled), (1, Some(true)));
+
+        // Bounded InTransition polls unlock the tile once retries are exhausted.
+        st.enabled = Some(false);
+        ctl.apply_reading(hotspot::Reading::InTransition, t0 + Duration::from_secs(35), true, &mut st);
+        assert!(st.transitioning && ctl.deadline().is_some());
+        for i in 1..=HOTSPOT_TRANSITION_RETRIES {
+            ctl.on_poll(t0 + Duration::from_secs(35 + i as u64), true, &mut st, || hotspot::Reading::InTransition);
+        }
+        assert!(!st.transitioning);
+    }
+    #[test]
+    fn next_cmd_picks_earliest_deadline_and_delivers_wifi_while_hotspot_waits() {
+        let (tx, rx) = channel();
+        let now = Instant::now();
+        tx.send(Cmd::Scan).unwrap();
+        assert!(matches!(next_cmd(&rx, Some(now + Duration::from_secs(4)), Some(now + Duration::from_secs(1))), Some(Cmd::Scan)));
+        assert!(matches!(next_cmd(&rx, Some(now + Duration::from_secs(4)), Some(now)), Some(Cmd::HotspotPoll)));
     }
 }

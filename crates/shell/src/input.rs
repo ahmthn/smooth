@@ -927,16 +927,20 @@ impl App {
     }
     fn slide(&mut self, s: &Slide, r: Rect, thick: bool, x: f32) {
         let x = if self.leftward(s) { r.x + r.right() - x } else { x };
-        let v = if thick { (x - r.x - r.h / 2.0) / (r.w - r.h) } else { (x - r.x) / r.w };
+        let v = if thick && matches!(s, Slide::Volume) {
+            (x - r.x - r.h) / (r.w - r.h).max(1.0)
+        } else if thick {
+            (x - r.x - r.h / 2.0) / (r.w - r.h).max(1.0)
+        } else {
+            (x - r.x) / r.w.max(1.0)
+        };
         self.slide_to(s, v.clamp(0.0, 1.0));
     }
     pub fn slide_to(&mut self, s: &Slide, v: f32) {
         match s {
             Slide::Volume => {
-                if self.st.sound.muted && v > 0.0 {
-                    let _ = self.to.audio.send(audio::Cmd::ToggleMute);
-                }
-                (self.st.sound.volume, self.st.sound.muted) = (v, false);
+                self.st.sound.volume = v;
+                self.st.sound.muted = v <= 0.001;
                 let _ = self.to.audio.send(audio::Cmd::Volume(v));
                 self.dirty |= topic::SOUND;
             }
@@ -983,8 +987,14 @@ impl App {
             }
             // And so are the windows that end above the bar.
             (Slide::Distance | Slide::Size, _) => self.later(Tick::Settled, 300),
-            (Slide::Volume, _) if self.st.cfg.quick.chime => {
-                let _ = self.to.audio.send(audio::Cmd::Chime);
+            (Slide::Volume, _) => {
+                let _ = self.to.audio.send(audio::Cmd::Sync);
+                if self.st.cfg.quick.chime {
+                    let _ = self.to.audio.send(audio::Cmd::Chime);
+                }
+            }
+            (Slide::App(_), _) => {
+                let _ = self.to.audio.send(audio::Cmd::Sync);
             }
             _ => {}
         }
@@ -1125,8 +1135,14 @@ impl App {
             return;
         }
         // Not those in a list, which has to scroll on when one of them comes along.
-        let over = place.filter(|p| matches!(p, Place::Chrome(_))).and_then(|p| Some(self.screens[n].spot(slot, p)?.0.act.clone()));
-        if let Some(Act::Slide(s)) = over {
+        let over = place.filter(|p| matches!(p, Place::Chrome(_))).and_then(|p| {
+            let spot = self.screens[n].spot(slot, p)?.0;
+            match &spot.act {
+                Act::Slide(s) => Some(s.clone()),
+                _ => spot.wheel_slide.clone(),
+            }
+        });
+        if let Some(s) = over {
             if let Some(v) = self.stands(&s) {
                 self.turned += turn.delta;
                 let steps = self.turned / 60;

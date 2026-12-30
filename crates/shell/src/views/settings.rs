@@ -1583,6 +1583,7 @@ mod tests {
         let stays = [
             "general.name",
             "general.welcomed",
+            "quick.layout_version",
             "games.exes",
             "bar.pins",
             "bar.start_pins",

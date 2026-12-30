@@ -232,7 +232,7 @@ pub fn size(st: &State, ctx: Ctx, q: Quick) -> (f32, f32) {
         Quick::Wifi | Quick::Bluetooth => 440.0,
         Quick::Vpn => (PAD * 2.0 + 48.0 + (st.net.vpns.len() as f32 * 48.0).max(150.0) + 46.0).min(440.0),
         Quick::Tray => (PAD * 2.0 + 48.0 + every_tray(st).len().max(1) as f32 * 46.0).min(500.0),
-        Quick::Sound => (PAD * 2.0 + 48.0 + 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)).min(620.0),
+        Quick::Sound => (PAD * 2.0 + 48.0 + sound_body_height(st)).min(620.0),
         Quick::Power => {
             let above = if st.battery.is_some() { 76.0 } else { 0.0 } + if st.mode.is_some() { 28.0 + 40.0 + 12.0 } else { 0.0 };
             PAD * 2.0 + 48.0 + above + 28.0 + (st.plans.len() as f32 * 42.0).min(260.0) + 44.0
@@ -272,8 +272,7 @@ pub fn draw(ui: &mut Ui, q: Quick) {
         Quick::Sound => {
             let mut a = a;
             head(ui, &mut a, tr("Sound"), None);
-            let st = ui.st;
-            ui.out.body = Some((a, 28.0 + st.sound.devices.len() as f32 * 44.0 + 44.0 + session_height(st)));
+            ui.out.body = Some((a, sound_body_height(ui.st)));
         }
         Quick::Power => power(ui, a),
     }
@@ -300,9 +299,13 @@ fn wide(ui: &mut Ui, r: Rect, t: Tile, glyph: char, title: &str, sub: &str, on: 
         ui.plate(r, 17.0, c.card);
     }
     // Some have nothing to switch and only lead further.
-    let role = if matches!(act, Act::Open(_) | Act::Url(_)) { Role::Button } else { Role::Toggle(on) };
+    let busy = matches!(act, Act::None);
+    let role = if busy || matches!(act, Act::Open(_) | Act::Url(_)) { Role::Button } else { Role::Toggle(on) };
     let s = ui.spot(r, &pair(title, sub), 17.0, act);
     s.role = role;
+    if busy {
+        s.glow = None;
+    }
     s.alt = page(t);
     let mut a = r.inset(11.0, 0.0);
     let i = a.cut_left(36.0).center(36.0, 36.0);
@@ -378,6 +381,40 @@ fn wide_tile(ui: &mut Ui, r: Rect, t: Tile) {
             };
             wide(ui, r, t, g::BLUETOOTH, "Bluetooth", sub, on, Act::Bluetooth(!on), n.bluetooth.map(|_| open(Quick::Bluetooth)));
         }
+        Tile::Hotspot => {
+            let h = &n.hotspot;
+            let on = h.active();
+            let sub_owned: String;
+            let sub: &str = match h.pending {
+                Some(target) => under_way(target),
+                None if h.transitioning => tr("Refreshing…"),
+                None => match h.enabled {
+                    Some(true) => match h.clients {
+                        Some(count) if count > 0 => {
+                            sub_owned = format!("{} · {count}", tr("On"));
+                            &sub_owned
+                        }
+                        _ => tr("On"),
+                    },
+                    Some(false) => tr("Off"),
+                    None => tr("Not available"),
+                },
+            };
+            let act = if h.busy() {
+                Act::None
+            } else if let Some(cur) = h.enabled {
+                Act::Hotspot(!cur)
+            } else {
+                page(t)
+            };
+            wide(ui, r, t, g::HOTSPOT, tr("Hotspot"), sub, on, act, Some(page(t)));
+            if let Some(ssid) = h.ssid.as_deref().filter(|_| h.enabled == Some(true)) {
+                if let Some(s) = ui.out.spots.iter_mut().rev().find(|s| s.r == r) {
+                    s.tip = Some(ssid.into());
+                    s.detail = ssid.into();
+                }
+            }
+        }
         Tile::Sound => {
             let out = st.sound.devices.iter().find(|d| d.id == st.sound.device);
             let glyph = if out.is_some_and(|d| d.headphones) { g::HEADPHONES } else { g::SPEAKER };
@@ -432,7 +469,6 @@ fn small_tile(ui: &mut Ui, r: Rect, t: Tile) {
         Tile::NightLight => (st.night, st.night.map_or(page(t), |on| Act::Night(!on))),
         Tile::DarkMode => (Some(st.all_dark), Act::AllDark(!st.all_dark)),
         Tile::Airplane => (st.net.airplane, st.net.airplane.map_or(page(t), |on| Act::Airplane(!on))),
-        Tile::Hotspot => (st.net.hotspot, st.net.hotspot.map_or(page(t), |on| Act::Hotspot(!on))),
         // Windows lets nobody else switch it.
         Tile::BatterySaver => (st.battery.map(|b| b.saver), page(t)),
         Tile::Microphones => {
@@ -491,12 +527,22 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let mut volume = a.cut_top(38.0);
     let button = volume.cut_right(38.0);
     volume.cut_right(6.0);
-    let loud = if st.sound.muted { 0.0 } else { st.sound.volume };
-    ui.slider(volume, loud, Some(volume_glyph(st)), tr("Volume"), Slide::Volume).alt = Act::Open(What::Quick(Quick::Sound));
-    level(ui, volume, loud, &if st.sound.muted { tr("Muted").to_string() } else { percent(loud) });
+    let muted = st.sound.muted;
+    let loud = if muted { 0.0 } else { st.sound.volume };
+    let sound_page = Act::Open(What::Quick(Quick::Sound));
+    let slider = ui.slider(volume, loud, Some(volume_glyph(st)), tr("Volume"), Slide::Volume);
+    slider.alt = sound_page.clone();
+    slider.value = st.sound.volume;
+    level(ui, volume, loud, &if muted { tr("Muted").to_string() } else { percent(loud) });
+    let mute_label = if muted { tr("Unmute") } else { tr("Mute") };
+    let mute = ui.spot(rect(volume.x, volume.y, volume.h, volume.h), mute_label, volume.h / 2.0, Act::Mute);
+    mute.role = Role::Toggle(muted);
+    mute.alt = sound_page;
+    mute.tip = Some(mute_label.into());
+    mute.wheel_slide = Some(Slide::Volume);
     a.cut_top(10.0);
 
-    let label = tr("Volume mixer");
+    let label = tr("Sound");
     let toggle = ui.icon_button(button, if st.mixer { g::UP } else { g::DOWN }, label, Act::Mixer);
     toggle.role = Role::Toggle(st.mixer);
     toggle.tip = Some(label.into());
@@ -505,9 +551,8 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let all = small_height(st);
     let mut area = a.cut_top(all.min((a.h - drives_height(st) - foot_height(st)).max(SMALL.1)));
     if st.mixer {
-        ui.text(label, area.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
-        area.cut_bottom(12.0);
-        ui.out.body = Some((area, session_height(st)));
+        area.cut_bottom(8.0);
+        ui.out.body = Some((area, sound_body_height(st)));
     } else if area.h < all - 1.0 {
         // A low screen has no room for all of them at once.
         area.cut_bottom(8.0);
@@ -820,26 +865,40 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 line(ui, r, (Tile::Vpn, g::VPN), &v.name, (sub, c.dim), v.connected, None, act);
             }
         }
-        Quick::Sound => {
-            // Windows also has spatial sound, and an output of its own for each app.
-            part(ui, a.cut_top(28.0), tr("Play through"), "ms-settings:sound");
-            for d in &st.sound.devices {
-                let r = a.cut_top(44.0).inset(0.0, 2.0);
-                choice(ui, r, &d.name, d.id == st.sound.device, Act::Output(d.id.clone()));
-            }
-            a.cut_top(12.0);
-            part(ui, a.cut_top(28.0), tr("Apps"), "ms-settings:apps-volume");
-            a.cut_top(4.0);
-            sessions(ui, a);
-        }
+        Quick::Sound => sound_body(ui, a),
         Quick::Power => {
             for p in &st.plans {
                 choice(ui, a.cut_top(42.0).inset(0.0, 2.0), &p.name, p.active, Act::Plan(p.id));
             }
         }
-        Quick::Main if st.mixer => sessions(ui, a),
+        Quick::Main if st.mixer => sound_body(ui, a),
         Quick::Main => small_tiles(ui, a),
     }
+}
+
+fn devices_height(st: &State) -> f32 {
+    if st.sound.devices.is_empty() { 40.0 } else { st.sound.devices.len() as f32 * 44.0 }
+}
+
+fn sound_body_height(st: &State) -> f32 {
+    28.0 + devices_height(st) + 12.0 + 28.0 + 4.0 + session_height(st)
+}
+
+fn sound_body(ui: &mut Ui, mut a: Rect) {
+    // Windows also has spatial sound, and an output of its own for each app.
+    part(ui, a.cut_top(28.0), tr("Play through"), "ms-settings:sound");
+    if ui.st.sound.devices.is_empty() {
+        ui.text(tr("No output"), a.cut_top(40.0).inset(4.0, 0.0), 13.0, 400, ui.c.faint);
+    } else {
+        for d in &ui.st.sound.devices {
+            let r = a.cut_top(44.0).inset(0.0, 2.0);
+            choice(ui, r, &d.name, d.id == ui.st.sound.device, Act::Output(d.id.clone()));
+        }
+    }
+    a.cut_top(12.0);
+    part(ui, a.cut_top(28.0), tr("Apps"), "ms-settings:apps-volume");
+    a.cut_top(4.0);
+    sessions(ui, a);
 }
 
 /// A heading with the way to the page of Windows that can do more.
@@ -946,16 +1005,96 @@ mod tests {
     }
     #[test]
     fn mixer_keeps_volume_and_tray_in_place() {
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        let mut st = State::new(Default::default(), look);
-        let ctx = Ctx { apps: 10, monitor: 1, w: 1920.0, h: 1080.0 };
-        let closed = size(&st, ctx, Quick::Main);
+        use crate::ui::tests::{screen, state, Easel};
+        let easel = Easel::new();
+        let mut st = state();
+        st.sound.devices = vec![
+            smooth_platform::audio::Device { id: "a".into(), name: "Speakers".into(), headphones: false },
+            smooth_platform::audio::Device { id: "b".into(), name: "Headphones".into(), headphones: true },
+        ];
+        st.sound.device = "a".into();
+        let ctx = screen(1080.0);
+        let closed_size = size(&st, ctx, Quick::Main);
+        let closed_out = easel.draw(&st, ctx, closed_size, |ui| draw(ui, Quick::Main));
+        let closed_slider = closed_out.spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::Volume))).unwrap().r;
+        let closed_toggle = closed_out.spots.iter().find(|s| matches!(s.act, Act::Mixer)).unwrap().r;
+
         st.mixer = true;
-        assert_eq!(size(&st, ctx, Quick::Main), closed);
-        assert_eq!(session_height(&st), 56.0);
+        assert_eq!(size(&st, ctx, Quick::Main), closed_size);
+        let open_out = easel.draw(&st, ctx, closed_size, |ui| draw(ui, Quick::Main));
+        assert_eq!(open_out.spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::Volume))).unwrap().r, closed_slider);
+        assert_eq!(open_out.spots.iter().find(|s| matches!(s.act, Act::Mixer)).unwrap().r, closed_toggle);
+        let (area, whole) = open_out.body.unwrap();
+        assert_eq!(whole, sound_body_height(&st));
+        let list = easel.draw(&st, ctx, (area.w, whole), |ui| body(ui, Quick::Main));
+        assert!(list.spots.iter().any(|s| matches!(&s.act, Act::Output(id) if id == "a")));
+        assert!(list.spots.iter().any(|s| matches!(&s.act, Act::Output(id) if id == "b")));
+        assert!(list.spots.iter().any(|s| matches!(&s.act, Act::Url(u) if u == "ms-settings:sound")));
+        assert!(list.spots.iter().any(|s| matches!(&s.act, Act::Url(u) if u == "ms-settings:apps-volume")));
+
         st.sound.sessions = vec![smooth_platform::audio::Session { exe: String::new(), volume: 0.5, muted: false, playing: true }; 10];
-        assert_eq!(size(&st, ctx, Quick::Main), closed);
+        assert_eq!(size(&st, ctx, Quick::Main), closed_size);
         assert_eq!(session_height(&st), 560.0);
+    }
+    #[test]
+    fn speaker_icon_toggles_mute_and_leaves_slider_track_clickable() {
+        use crate::ui::tests::{screen, state, Easel};
+        let easel = Easel::new();
+        let mut st = state();
+        st.sound.volume = 0.65;
+        st.sound.muted = true;
+        let ctx = screen(1080.0);
+        let out = easel.draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let slider = out.spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::Volume))).unwrap();
+        let mute = out.spots.iter().find(|s| matches!(s.act, Act::Mute)).unwrap();
+        assert_eq!(slider.value, 0.65);
+        assert_eq!(mute.role, Role::Toggle(true));
+        assert_eq!(mute.wheel_slide, Some(Slide::Volume));
+        // Hit-testing uses last-added spot (rposition): left icon hits Mute, track hits Volume slider.
+        let hit_icon = out.spots.iter().rfind(|s| s.r.contains(mute.r.cx(), mute.r.cy())).unwrap();
+        let hit_track = out.spots.iter().rfind(|s| s.r.contains(slider.r.x + slider.r.h + 12.0, slider.r.cy())).unwrap();
+        assert!(matches!(hit_icon.act, Act::Mute));
+        assert!(matches!(hit_track.act, Act::Slide(Slide::Volume)));
+        // RTL mirrors both spots so the mute icon sits on the right end of the slider.
+        st.rtl = true;
+        let rtl_out = easel.draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let rtl_slider = rtl_out.spots.iter().find(|s| matches!(s.act, Act::Slide(Slide::Volume))).unwrap();
+        let rtl_mute = rtl_out.spots.iter().find(|s| matches!(s.act, Act::Mute)).unwrap();
+        assert!((rtl_mute.r.right() - rtl_slider.r.right()).abs() < 0.5);
+        let rtl_hit = rtl_out.spots.iter().rfind(|s| s.r.contains(rtl_mute.r.cx(), rtl_mute.r.cy())).unwrap();
+        assert!(matches!(rtl_hit.act, Act::Mute));
+    }
+    #[test]
+    fn wide_hotspot_tile_handles_active_busy_and_unavailable_states() {
+        use crate::ui::tests::{screen, state, Easel};
+        let easel = Easel::new();
+        let mut st = state();
+        st.cfg.quick.tiles = vec![Tile::Hotspot];
+        let ctx = screen(1080.0);
+
+        // Unavailable -> body opens Windows hotspot settings.
+        let out = easel.draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let body = out.spots.iter().find(|s| s.r.w > 100.0 && matches!(&s.act, Act::Url(u) if u == smooth_platform::hotspot::PAGE));
+        assert!(body.is_some());
+
+        // Off -> body toggles on, chevron opens settings.
+        st.net.hotspot.enabled = Some(false);
+        let out = easel.draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let main_spot = out.spots.iter().find(|s| matches!(s.act, Act::Hotspot(true))).unwrap();
+        assert_eq!(main_spot.role, Role::Toggle(false));
+        assert!(out.spots.iter().any(|s| s.r.w < 60.0 && matches!(&s.act, Act::Url(u) if u == smooth_platform::hotspot::PAGE)));
+
+        // Active with clients and SSID -> tooltip/detail carries SSID.
+        st.net.hotspot = smooth_platform::net::HotspotState { enabled: Some(true), pending: None, clients: Some(2), ssid: Some("LaptopAP".into()), transitioning: false };
+        let out = easel.draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        let active_spot = out.spots.iter().find(|s| matches!(s.act, Act::Hotspot(false))).unwrap();
+        assert_eq!(active_spot.tip.as_deref(), Some("LaptopAP"));
+        assert_eq!(active_spot.detail, "LaptopAP");
+
+        // Busy (pending) -> body click becomes Act::None (double-click guard).
+        st.net.hotspot.pending = Some(false);
+        let out = easel.draw(&st, ctx, size(&st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        assert!(!out.spots.iter().any(|s| matches!(s.act, Act::Hotspot(_))));
     }
     #[test]
     fn project_opens_the_windows_chooser_and_offers_display_settings() {

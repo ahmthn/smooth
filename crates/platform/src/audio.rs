@@ -47,6 +47,8 @@ pub enum Cmd {
     /// Change by hundredths.
     Step(i32),
     /// Let hear how loud it is now.
+    /// Force-post the current audio state even if unchanged (e.g. after a slider drag ends).
+    Sync,
     Chime,
     ToggleMute,
     Device(String),
@@ -400,7 +402,7 @@ pub fn start(post: Post<Sound>) -> Sender<Cmd> {
                     now.sessions = sessions(d);
                 }
             }
-            if now != last {
+            if now != last || matches!(next, Cmd::Sync) {
                 last = now.clone();
                 post(now);
             }

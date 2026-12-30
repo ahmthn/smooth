@@ -287,6 +287,7 @@ impl Tile {
     pub const ALL: &'static [Tile] = &[
         Tile::Network,
         Tile::Bluetooth,
+        Tile::Hotspot,
         Tile::Sound,
         Tile::Power,
         Tile::Vpn,
@@ -298,7 +299,6 @@ impl Tile {
         Tile::NightLight,
         Tile::DarkMode,
         Tile::Airplane,
-        Tile::Hotspot,
         Tile::BatterySaver,
         Tile::Microphones,
         Tile::Cast,
@@ -307,7 +307,7 @@ impl Tile {
     ];
     /// The wide ones come first, and also say how things stand.
     pub fn wide(self) -> bool {
-        matches!(self, Tile::Network | Tile::Bluetooth | Tile::Sound | Tile::Power | Tile::Vpn)
+        matches!(self, Tile::Network | Tile::Bluetooth | Tile::Hotspot | Tile::Sound | Tile::Power | Tile::Vpn)
     }
 }
 
@@ -917,6 +917,8 @@ pub struct QuickCfg {
     /// Those that are shown, in their order.
     #[serde(deserialize_with = "known")]
     pub tiles: Vec<Tile>,
+    /// One-time migration marker for default quick tile layouts.
+    pub layout_version: u8,
     /// Write on the sliders how far they are.
     pub percent: bool,
     /// The brightness slider sets every screen, and not only the one it is on.
@@ -926,6 +928,22 @@ pub struct QuickCfg {
     /// What can be pulled out, while there is something.
     pub drives: bool,
 }
+
+const QUICK_LAYOUT_VERSION: u8 = 1;
+const LEGACY_TILES_072: &[Tile] = &[
+    Tile::Network,
+    Tile::Bluetooth,
+    Tile::Sound,
+    Tile::Power,
+    Tile::Quiet,
+    Tile::Focus,
+    Tile::Theme,
+    Tile::Screenshot,
+    Tile::ColourPicker,
+    Tile::NightLight,
+    Tile::Cast,
+    Tile::Accessibility,
+];
 
 impl QuickCfg {
     pub fn toggle(&mut self, t: Tile) {
@@ -1201,7 +1219,8 @@ impl Default for QuickCfg {
     fn default() -> Self {
         use Tile::*;
         Self {
-            tiles: vec![Network, Bluetooth, Sound, Power, Quiet, Focus, Theme, Screenshot, ColourPicker, NightLight, Cast, Accessibility],
+            tiles: vec![Network, Bluetooth, Hotspot, Power, Quiet, Focus, Theme, Screenshot, ColourPicker, NightLight, Cast, Accessibility],
+            layout_version: QUICK_LAYOUT_VERSION,
             percent: false,
             all_screens: false,
             chime: false,
@@ -1411,6 +1430,18 @@ impl Config {
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {
             c.bar.put(Island::ShowDesktop, Some(Zone::Right));
         }
+        // Up to 0.7.2 the default 2x2 wide grid had Sound instead of Hotspot.
+        // Migrate legacy untouched defaults once; leave customized tile lists alone.
+        if t.get("quick").is_some_and(|q| q.get("layout_version").is_none()) {
+            if c.quick.tiles == LEGACY_TILES_072 {
+                for tile in &mut c.quick.tiles {
+                    if *tile == Tile::Sound {
+                        *tile = Tile::Hotspot;
+                    }
+                }
+            }
+            c.quick.layout_version = QUICK_LAYOUT_VERSION;
+        }
         // Up to 0.6 a week began on Monday or on Sunday, whatever Windows said.
         if let Some(monday) = t.get("general").filter(|g| g.get("week").is_none()).and_then(|g| g.get("week_starts_monday")?.as_bool()) {
             c.general.week = if monday { Week::Monday } else { Week::Sunday };
@@ -1556,6 +1587,28 @@ mod tests {
         q.toggle(Focus);
         q.toggle(Cast);
         assert_eq!(q.tiles, [Sound, Network, Quiet, Cast]);
+    }
+    #[test]
+    fn quick_layout_migrates_legacy_default_once_and_preserves_custom_tiles() {
+        use Tile::*;
+        assert!(Hotspot.wide());
+        assert_eq!(&QuickCfg::default().tiles[..4], &[Network, Bluetooth, Hotspot, Power]);
+        // Legacy untouched default migrates Sound -> Hotspot and stamps layout_version = 1.
+        let legacy = "[quick]\ntiles = [\"network\", \"bluetooth\", \"sound\", \"power\", \"quiet\", \"focus\", \"theme\", \"screenshot\", \"colour-picker\", \"night-light\", \"cast\", \"accessibility\"]\n";
+        let migrated = Config::parse(legacy);
+        assert_eq!(migrated.quick.tiles, QuickCfg::default().tiles);
+        assert_eq!(migrated.quick.layout_version, QUICK_LAYOUT_VERSION);
+        // Once migrated (layout_version = 1), manually restoring Sound stays untouched.
+        let manual = "[quick]\nlayout_version = 1\ntiles = [\"network\", \"bluetooth\", \"sound\", \"power\", \"quiet\", \"focus\", \"theme\", \"screenshot\", \"colour-picker\", \"night-light\", \"cast\", \"accessibility\"]\n";
+        assert_eq!(Config::parse(manual).quick.tiles[2], Sound);
+        // Custom tile lists without layout_version are never clobbered.
+        let custom = "[quick]\ntiles = [\"network\", \"sound\", \"power\"]\n";
+        let custom_cfg = Config::parse(custom);
+        assert_eq!(custom_cfg.quick.tiles, [Network, Sound, Power]);
+        assert_eq!(custom_cfg.quick.layout_version, QUICK_LAYOUT_VERSION);
+        // Both Sound and Hotspot kept when both chosen.
+        let both = "[quick]\ntiles = [\"network\", \"sound\", \"hotspot\", \"power\"]\n";
+        assert_eq!(Config::parse(both).quick.tiles, [Network, Sound, Hotspot, Power]);
     }
     #[test]
     fn a_drive_that_is_gone_can_come_back() {

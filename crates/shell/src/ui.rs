@@ -134,6 +134,8 @@ pub struct Spot {
     pub glow: Option<f32>,
     /// A slider's value.
     pub value: f32,
+    /// Slider controlled when scrolling the mouse wheel over this spot (e.g. volume mute icon).
+    pub wheel_slide: Option<Slide>,
     /// Shown in a bubble while hovering.
     pub tip: Option<String>,
     /// Can be dragged along the bar.
@@ -366,6 +368,7 @@ impl<'a, 'p> Ui<'a, 'p> {
             role: Role::Button,
             glow: Some(glow),
             value: 0.0,
+            wheel_slide: None,
             tip: None,
             drag: None,
             take: None,
